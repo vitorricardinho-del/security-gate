@@ -3,6 +3,26 @@
 Formato baseado em [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/).
 Versões seguem [SemVer](https://semver.org/lang/pt-BR/): `MAIOR.MENOR.CORREÇÃO`.
 
+## [5.5.0] — 2026-12-05
+
+### Corrigido
+- **Falso PASSOU:** scanner que quebrava (saída vazia ou inválida) era
+  contado como "0 achados". Agora vai para "Com erro" com o motivo, e o
+  resultado diz que ficou incompleto (`--strict` reprova). Vale para bandit,
+  semgrep, pip-audit, osv-scanner e gitleaks. Encontrado num app real em que
+  o pip-audit falhava por conflito de versões no `requirements.txt`.
+- osv-scanner sem nenhum arquivo de dependências é "pulado", não erro.
+
+### Adicionado
+- Achados de dependência com a linha do pacote, a versão que corrige
+  (`fix_version`) e a marca de dependência indireta (`indirect`).
+- Resumo por pacote no terminal, no Markdown e no JSON (`dependencias`).
+- gitleaks roda com `--redact`.
+
+### Testado
+- gitleaks 8.30.1 e osv-scanner 2.7.1 no Windows, pela primeira vez com os
+  programas reais (antes só com saídas simuladas).
+
 ## [5.4.0] — 2026-12-05
 
 ### Adicionado

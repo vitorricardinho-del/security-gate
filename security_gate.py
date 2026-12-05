@@ -73,7 +73,7 @@ from pathlib import Path
 from collections.abc import Callable
 from urllib.parse import quote
 
-__version__ = "5.4.0"
+__version__ = "5.5.0"
 
 # --------------------------------------------------------------------------- #
 # Saída em UTF-8 (evita erro de símbolos no terminal do Windows)
@@ -141,6 +141,10 @@ class ScannerSkip(Exception):
     """Um scanner decidiu não rodar (ex: nada relevante mudou)."""
 
 
+class ScannerError(Exception):
+    """O scanner rodou mas quebrou: NÃO pode virar '0 achados' (falso PASSOU)."""
+
+
 # --------------------------------------------------------------------------- #
 # Modelos
 # --------------------------------------------------------------------------- #
@@ -156,6 +160,8 @@ class Finding:
     also: list["Finding"] = field(default_factory=list)  # mesmo problema, outros scanners
     package: str = ""  # dependência vulnerável (pip-audit / osv-scanner)
     aliases: list[str] = field(default_factory=list)  # ids da vuln: PYSEC, CVE, GHSA...
+    fix_version: str = ""  # menor versão que corrige (dependências)
+    indirect: bool = False  # dependência que vem de outro pacote
 
     def sev_rank(self) -> int:
         return SEVERITY_ORDER.get(self.severity.upper(), 0)
@@ -210,6 +216,86 @@ def _run(cmd: list[str], timeout: int | None = None) -> subprocess.CompletedProc
     """
     return subprocess.run(cmd, capture_output=True, text=True, check=False,
                           encoding="utf-8", errors="replace", timeout=timeout)
+
+
+def _erro_curto(cp: subprocess.CompletedProcess) -> str:
+    """A linha de erro mais útil da saída de um scanner (para o relatório)."""
+    linhas = [x.strip() for x in ((cp.stderr or "") + "\n" + (cp.stdout or "")).splitlines()
+              if x.strip()]
+    boa = next((x for x in linhas if re.search(r"(?i)\berror\b|\bfailed\b|\bfalh", x)),
+               linhas[-1] if linhas else "")
+    boa = re.sub(r"^(ERROR|WARNING):[\w.]+:\s*", "", boa)
+    boa = re.sub(r"^internal pip failure:\s*(ERROR:\s*)?", "", boa)
+    boa = boa if len(boa) <= 200 else boa[:197] + "..."
+    return f"saiu com código {cp.returncode}" + (f": {boa}" if boa else "")
+
+
+def _json_do_scanner(cp: subprocess.CompletedProcess):
+    """
+    Lê o JSON que o scanner imprimiu. Saída vazia só vale como 'nada achado'
+    se o scanner terminou com código 0; senão é erro (e não um falso PASSOU).
+    """
+    texto = (cp.stdout or "").strip()
+    if not texto:
+        if cp.returncode == 0:
+            return {}
+        raise ScannerError(_erro_curto(cp))
+    try:
+        return json.loads(texto)
+    except json.JSONDecodeError:
+        raise ScannerError(_erro_curto(cp)) from None
+
+
+def _ver_key(v: str) -> tuple:
+    """Chave para comparar versões: '10.3.0' > '10.2.0'; '2.0rc1' < '2.0'."""
+    partes = re.findall(r"\d+|[A-Za-z]+", v or "")
+    return tuple((1, int(x)) if x.isdigit() else (0, x.lower()) for x in partes) + ((1, -1),)
+
+
+def _pkg_regex(nome: str) -> re.Pattern:
+    corpo = r"[-_.]".join(re.escape(x) for x in re.split(r"[-_.]+", nome) if x)
+    return re.compile(r"""(?i)(^|["'\s])""" + corpo + r"""(?=["'\s=<>!~\[;:@,]|$)""")
+
+
+_MANIFESTOS = {"requirements.txt", "pyproject.toml", "pipfile", "setup.cfg", "setup.py",
+               "package.json"}
+
+
+def _dep_line(caminho: str, nome: str, cache: dict) -> tuple[int, bool]:
+    """
+    (linha onde o pacote aparece no arquivo, é indireta?). Indireta = o arquivo
+    é uma lista de dependências escrita à mão e o pacote não está nela.
+    """
+    if caminho not in cache:
+        try:
+            cache[caminho] = Path(caminho).read_text(encoding="utf-8-sig",
+                                                     errors="ignore").splitlines()
+        except OSError:
+            cache[caminho] = None
+    linhas = cache[caminho]
+    if linhas is None:
+        return 0, False
+    rx = _pkg_regex(nome)
+    for n, linha in enumerate(linhas, 1):
+        codigo = linha.split("#", 1)[0] if not caminho.endswith(".json") else linha
+        if rx.search(codigo):
+            return n, False
+    base = Path(caminho).name.lower()
+    manifesto = base in _MANIFESTOS or (base.startswith("requirements") and base.endswith(".txt"))
+    return 0, manifesto
+
+
+def _osv_fixed(vuln: dict, nome: str, versao: str) -> str:
+    """Menor versão corrigida, acima da instalada, segundo a base OSV."""
+    alvo = _pkg_key(nome)
+    fixas = []
+    for af in vuln.get("affected", []) or []:
+        if _pkg_key((af.get("package") or {}).get("name", "")) != alvo:
+            continue
+        for rg in af.get("ranges", []) or []:
+            fixas += [e["fixed"] for e in rg.get("events", []) or [] if e.get("fixed")]
+    acima = [v for v in fixas if _ver_key(v) > _ver_key(versao)]
+    return min(acima, key=_ver_key) if acima else ""
 
 
 def _posix(p: str) -> str:
@@ -947,10 +1033,7 @@ def run_bandit(ctx: ScanContext) -> list[Finding]:
             cmd += ["-x", ",".join(padroes)]
     cp = _run(cmd, ctx.timeout)
     findings: list[Finding] = []
-    try:
-        data = json.loads(cp.stdout or "{}")
-    except json.JSONDecodeError:
-        return findings
+    data = _json_do_scanner(cp)
     mapa = {"LOW": "LOW", "MEDIUM": "MEDIUM", "HIGH": "HIGH"}
     for r in data.get("results", []):
         findings.append(Finding(
@@ -975,25 +1058,36 @@ def run_pip_audit(ctx: ScanContext) -> list[Finding]:
     cp = _run(cmd, ctx.timeout)
     findings: list[Finding] = []
     try:
-        data = json.loads(cp.stdout or "{}")
-    except json.JSONDecodeError:
-        return findings
+        data = _json_do_scanner(cp)
+    except ScannerError as e:
+        if "conflicting dependencies" in (cp.stderr or "") + (cp.stdout or ""):
+            raise ScannerError(
+                f"{str(e).replace(str(req), 'requirements.txt')} — o requirements.txt tem versões que não instalam juntas; o pip-audit "
+                f"precisa instalar para auditar (o osv-scanner audita sem instalar)") from None
+        raise
     deps = data.get("dependencies", []) if isinstance(data, dict) else data
+    cache: dict = {}
     for dep in deps:
         name = dep.get("name", "?")
         versao = dep.get("version", "")
+        linha, indireta = _dep_line(str(req), name, cache) if req.exists() else (0, False)
         for vuln in dep.get("vulns", []) or []:
             vid = vuln.get("id", "vuln")
-            fixv = ", ".join(vuln.get("fix_versions", []) or [])
+            versoes = vuln.get("fix_versions", []) or []
+            fixv = ", ".join(versoes)
             msg = f"{name} {versao}: {vid} — dependência vulnerável"
+            if indireta:
+                msg += " (indireta)"
             if fixv:
                 msg += f" (corrigido em {fixv})"
             findings.append(Finding(
                 tool="pip-audit", severity="HIGH", message=msg,
                 file="requirements.txt" if req.exists() else "(ambiente)",
-                rule=vid,
+                line=linha, rule=vid,
                 fix=f"Atualize {name} para {fixv}." if fixv else "",
                 package=name, aliases=[vid, *(vuln.get("aliases") or [])],
+                fix_version=min(versoes, key=_ver_key) if versoes else "",
+                indirect=indireta,
             ))
     return findings
 
@@ -1019,6 +1113,7 @@ def parse_osv_json(data: dict, excludes: list[str]) -> list[Finding]:
     findings: list[Finding] = []
     gh_map = {"CRITICAL": "CRITICAL", "HIGH": "HIGH", "MODERATE": "MEDIUM",
               "MEDIUM": "MEDIUM", "LOW": "LOW"}
+    cache: dict = {}
     for res in data.get("results", []) or []:
         origem = (res.get("source") or {}).get("path", "")
         if _in_excluded(origem, excludes):
@@ -1029,6 +1124,7 @@ def parse_osv_json(data: dict, excludes: list[str]) -> list[Finding]:
             eco = info.get("ecosystem", "")
             vulns = {v.get("id"): v for v in pkg.get("vulnerabilities", []) or []}
             grupos = pkg.get("groups") or [{"ids": [vid]} for vid in vulns]
+            linha, indireta = _dep_line(origem, nome, cache) if origem else (0, False)
             for g in grupos:
                 ids = g.get("ids", []) or []
                 if not ids:
@@ -1043,13 +1139,25 @@ def parse_osv_json(data: dict, excludes: list[str]) -> list[Finding]:
                 sev = sev or "HIGH"
                 principal = next((i for i in ids if i.startswith("GHSA")), ids[0])
                 resumo = (vulns.get(principal, {}) or {}).get("summary", "")
+                corrigidas = [c for c in (_osv_fixed(vulns.get(i, {}) or {}, nome, versao)
+                                          for i in ids) if c]
+                fixv = max(corrigidas, key=_ver_key) if corrigidas else ""
                 msg = f"{nome} {versao} ({eco}): {principal}"
+                if indireta:
+                    msg += " (indireta)"
                 if resumo:
                     msg += f" — {resumo}"
+                if fixv:
+                    dica = f"Atualize {nome} para {fixv} ou mais nova."
+                else:
+                    dica = f"Atualize {nome} para uma versão corrigida."
+                if indireta:
+                    dica += (f" Ela vem de outro pacote: atualize o pacote principal ou fixe "
+                             f"{nome}>={fixv or 'X'} no {Path(origem).name}.")
                 findings.append(Finding(
                     tool="osv-scanner", severity=sev, message=msg,
-                    file=origem, rule=principal,
-                    fix=f"Atualize {nome} para uma versão corrigida.",
+                    file=origem, line=linha, rule=principal,
+                    fix=dica, fix_version=fixv, indirect=indireta,
                     package=nome,
                     aliases=list(dict.fromkeys([
                         *ids, *(g.get("aliases") or []),
@@ -1062,27 +1170,35 @@ def parse_osv_json(data: dict, excludes: list[str]) -> list[Finding]:
 def run_osv(ctx: ScanContext) -> list[Finding]:
     if not ctx.deps_changed():
         raise ScannerSkip("nenhuma dependência mudou")
+    ultimo = None
     for cmd in (["osv-scanner", "scan", "source", "-r", "--format", "json", ctx.root],
                 ["osv-scanner", "--format", "json", "-r", ctx.root]):
         cp = _run(cmd, ctx.timeout)
+        if "No package sources found" in (cp.stdout or "") + (cp.stderr or ""):
+            raise ScannerSkip("nenhum arquivo de dependências no projeto")
         try:
             data = json.loads(cp.stdout or "")
         except json.JSONDecodeError:
-            continue
+            ultimo = cp
+            continue  # versão antiga do osv-scanner: tenta a sintaxe antiga
         return parse_osv_json(data, ctx.excludes)
-    return []
+    raise ScannerError(_erro_curto(ultimo)) if ultimo else ScannerError("sem saída")
 
 
 def run_gitleaks(ctx: ScanContext) -> list[Finding]:
     with tempfile.NamedTemporaryFile(suffix=".json", delete=False) as tf:
         report = tf.name
     try:
-        _run(["gitleaks", "detect", "--source", ctx.root, "--no-git",
-              "--report-format", "json", "--report-path", report], ctx.timeout)
+        # --redact: o valor do segredo nunca é gravado no relatório temporário
+        cp = _run(["gitleaks", "detect", "--source", ctx.root, "--no-git", "--redact",
+                   "--report-format", "json", "--report-path", report], ctx.timeout)
         try:
             data = json.loads(Path(report).read_text(encoding="utf-8") or "[]")
         except (json.JSONDecodeError, FileNotFoundError):
-            data = []
+            data = None
+        if cp.returncode not in (0, 1) and not data:  # 1 = achou segredo
+            raise ScannerError(_erro_curto(cp))
+        data = data or []
     finally:
         Path(report).unlink(missing_ok=True)
     findings: list[Finding] = []
@@ -1113,10 +1229,7 @@ def run_semgrep(ctx: ScanContext) -> list[Finding]:
     cmd += alvos
     cp = _run(cmd, ctx.timeout)
     findings: list[Finding] = []
-    try:
-        data = json.loads(cp.stdout or "{}")
-    except json.JSONDecodeError:
-        return findings
+    data = _json_do_scanner(cp)
     mapa = {"ERROR": "HIGH", "WARNING": "MEDIUM", "INFO": "LOW"}
     for r in data.get("results", []):
         extra = r.get("extra", {})
@@ -1215,7 +1328,7 @@ def fingerprint(f: Finding, cache: LineCache) -> str:
     quando você acrescenta código acima), e sim o conteúdo da linha.
     """
     conteudo = ""
-    if f.file and f.line and not f.file.startswith("("):
+    if f.file and f.line and not f.file.startswith("(") and not f.package:
         conteudo = " ".join(cache.line(f.file, f.line).split())
     base = f"{f.tool}|{f.rule}|{f.file}|{conteudo or f.message}"
     return hashlib.sha1(base.encode("utf-8")).hexdigest()[:16]
@@ -1343,6 +1456,11 @@ def _merge(membros: list[Finding]) -> Finding:
     principal.also = [*principal.also, *outros]
     if not principal.fix:
         principal.fix = next((m.fix for m in outros if m.fix), "")
+    versoes = [m.fix_version for m in membros if m.fix_version]
+    if versoes:
+        principal.fix_version = max(versoes, key=_ver_key)
+    if not principal.line:
+        principal.line = next((m.line for m in outros if m.line), 0)
     return principal
 
 
@@ -1624,8 +1742,20 @@ def print_report(result: GateResult, fail_on: list[str]) -> None:
             if f.fix:
                 print(f"             {C.GRAY}↳ {f.fix}{C.END}")
         print(f"{C.GRAY}-----------------------------------------------------------{C.END}")
+        deps = dependency_summary(result.findings)
+        if deps:
+            print(f"{C.BOLD}Dependências vulneráveis (resumo):{C.END}")
+            for p in deps:
+                cor = C.RED if SEVERITY_ORDER[p["pior"]] >= SEVERITY_ORDER["HIGH"] else C.YELLOW
+                print(f"  {cor}•{C.END} {_resumo_dep_texto(p)}")
+            print(f"{C.GRAY}-----------------------------------------------------------{C.END}")
 
-    if result.passed:
+    if result.passed and result.failed:
+        print(f"RESULTADO: {C.GREEN}{C.BOLD}✔ PASSOU{C.END} — {C.YELLOW}mas incompleto: "
+              f"{len(result.failed)} scanner(s) com erro ({', '.join(result.failed)}). "
+              f"Use --strict para reprovar nesse caso.{C.END}"
+              + (f"  [{resumo}]" if _QUIET else ""))
+    elif result.passed:
         print(f"RESULTADO: {C.GREEN}{C.BOLD}✔ PASSOU{C.END} — pode seguir pro próximo passo."
               + (f"  [{resumo}]" if _QUIET else ""))
     else:
@@ -1640,6 +1770,37 @@ def print_report(result: GateResult, fail_on: list[str]) -> None:
                   f"acima antes de seguir.")
     if not _QUIET:
         print(f"{C.BOLD}==========================================================={C.END}")
+
+
+def dependency_summary(findings: list[Finding]) -> list[dict]:
+    """Um resumo por pacote vulnerável: quantas falhas e para qual versão ir."""
+    pacotes: dict[str, dict] = {}
+    for f in findings:
+        if not f.package:
+            continue
+        p = pacotes.setdefault(_pkg_key(f.package), {
+            "pacote": f.package, "versao": "", "falhas": 0, "pior": "INFO",
+            "atualizar_para": "", "indireta": f.indirect, "arquivo": f.file})
+        p["falhas"] += 1
+        versao = re.match(r"\S+ (\S+)", f.message)
+        if versao and not p["versao"]:
+            p["versao"] = versao.group(1).rstrip(":")
+        if SEVERITY_ORDER.get(f.severity.upper(), 0) > SEVERITY_ORDER[p["pior"]]:
+            p["pior"] = f.severity.upper()
+        for v in [f.fix_version, *(o.fix_version for o in f.also)]:
+            if v and (not p["atualizar_para"] or _ver_key(v) > _ver_key(p["atualizar_para"])):
+                p["atualizar_para"] = v
+    return sorted(pacotes.values(),
+                  key=lambda p: (-SEVERITY_ORDER[p["pior"]], -p["falhas"], p["pacote"].lower()))
+
+
+def _resumo_dep_texto(p: dict) -> str:
+    txt = f"{p['pacote']} {p['versao']}".strip() + f": {p['falhas']} falha(s), pior {p['pior']}"
+    if p["atualizar_para"]:
+        txt += f" → atualize para {p['atualizar_para']} ou mais nova"
+    if p["indireta"]:
+        txt += " (indireta)"
+    return txt
 
 
 def to_dict(result: GateResult) -> dict:
@@ -1664,6 +1825,7 @@ def to_dict(result: GateResult) -> dict:
         "tempo_total_s": result.total_seconds,
         "contagem": count_by_severity(result.findings),
         "achados": [asdict(f) for f in result.findings],
+        "dependencias": dependency_summary(result.findings),
     }
 
 
@@ -1714,6 +1876,10 @@ def to_markdown(result: GateResult) -> str:
                 msg += f" _(também: {also_text(f)})_".replace("|", "\\|")
             linhas.append(f"| {f.severity} | {f.tool} | {f.rule or '-'} | "
                           f"`{f.location() or '-'}` | {msg} | {fix} |")
+        deps = dependency_summary(result.findings)
+        if deps:
+            linhas += ["", "## Dependências vulneráveis (resumo)", ""]
+            linhas += [f"- {_resumo_dep_texto(p)}" for p in deps]
     else:
         linhas.append("_Nenhum achado novo._" if result.baseline_file else "_Nenhum achado._")
     return "\n".join(linhas) + "\n"

@@ -44,9 +44,11 @@ def test_bandit_no_modo_changed_recebe_so_os_py(monkeypatch, tmp_path):
         sg.run_bandit(sg.ScanContext(root=str(tmp_path), changed=["b.js"]))
 
 
-def test_bandit_saida_quebrada_nao_derruba(monkeypatch, tmp_path):
+def test_bandit_saida_quebrada_vira_erro_e_nao_zero_achados(monkeypatch, tmp_path):
+    """Antes virava '0 achados' (falso PASSOU); agora o scanner aparece como 'com erro'."""
     monkeypatch.setattr(sg, "_run", _fake_run("isto não é json"))
-    assert sg.run_bandit(sg.ScanContext(root=str(tmp_path))) == []
+    with pytest.raises(sg.ScannerError):
+        sg.run_bandit(sg.ScanContext(root=str(tmp_path)))
 
 
 def test_pip_audit(monkeypatch, tmp_path):

@@ -260,7 +260,7 @@ esta pasta estiver publicada no GitHub, num projeto seu crie o arquivo
 ```yaml
 repos:
   - repo: https://github.com/vitorricardinho-del/security-gate
-    rev: v5.4.0
+    rev: v5.5.0
     hooks:
       - id: security-gate
 ```
@@ -342,6 +342,35 @@ Ou `gitignore = false` no `security_gate.toml`.
 **Menos falso alarme:** o SG010 não acusa mais `{{ dados | tojson | safe }}`
 (o `tojson` já protege contra XSS), e o aviso de `host='0.0.0.0'` do bandit e
 do semgrep vira um item só.
+
+### Novidades da v5.5
+
+Testada com os **6 scanners de verdade** (incluindo gitleaks 8.30 e
+osv-scanner 2.7) num app Flask + Supabase real.
+
+**Scanner com erro não vira mais "0 achados".** Antes, se o pip-audit (ou
+outro) quebrasse, o gate mostrava "0 achados" e podia dar PASSOU sem ter
+auditado nada. Agora ele aparece em "Com erro", com o motivo, e o resultado
+avisa que ficou **incompleto**. Com `--strict`, isso reprova.
+
+Exemplo real: o pip-audit não consegue auditar um `requirements.txt` com
+versões que não instalam juntas. O gate agora explica isso e lembra que o
+osv-scanner audita sem precisar instalar.
+
+**Dependências mais claras:**
+- aponta a **linha** do pacote no `requirements.txt` / `package.json`;
+- diz se a dependência é **indireta** (vem de outro pacote);
+- diz **para qual versão atualizar** (calculado pela base OSV);
+- **resumo por pacote** no fim do relatório, por exemplo:
+
+```
+Dependências vulneráveis (resumo):
+  • pillow 10.2.0: 52 falha(s), pior CRITICAL → atualize para 13.0.0 ou mais nova
+  • flask-cors 4.0.0: 5 falha(s), pior HIGH → atualize para 6.0.0 ou mais nova
+```
+
+O gitleaks agora roda com `--redact` (o segredo nunca é gravado em disco
+pelo gate).
 
 ## 3. A política (o "portão" de verdade)
 
