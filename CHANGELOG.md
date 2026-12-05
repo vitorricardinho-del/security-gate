@@ -3,6 +3,22 @@
 Formato baseado em [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/).
 Versões seguem [SemVer](https://semver.org/lang/pt-BR/): `MAIOR.MENOR.CORREÇÃO`.
 
+## [5.6.0] — 2026-12-05
+
+### Adicionado
+- SG028: rotas POST/PUT/DELETE com login por sessão e sem proteção CSRF
+  (`CSRFProtect`, `FlaskForm` ou `SESSION_COOKIE_SAMESITE` Lax/Strict contam
+  como proteção; APIs sem sessão não são acusadas).
+- SG029: rota de login sem limite de tentativas (`flask-limiter` no projeto
+  ou contador próprio na rota contam como limite).
+- SG030 (LOW): app Flask sem cabeçalhos de segurança (Talisman,
+  `after_request` com `X-Frame-Options`/CSP ou `<meta>` de CSP).
+- As três olham o projeto todo (a proteção pode estar em outro arquivo),
+  também no modo `--changed`, e ignoram arquivos de teste.
+
+No app Flask + Supabase usado nos testes: 24 rotas POST sem CSRF, login sem
+limite e nenhum cabeçalho de segurança.
+
 ## [5.5.0] — 2026-12-05
 
 ### Corrigido

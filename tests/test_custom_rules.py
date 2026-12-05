@@ -230,5 +230,6 @@ def test_list_rules_sem_regra_repetida(capsys):
 
 def test_list_rules_cobre_todas_as_regras():
     ids_linha = {r["id"] for r in sg.LINE_RULES}
-    extras = {"SG013", "SG014", "SG015", "SG023", "SG024", "SG025", "SG026", "SG027"}
+    extras = {"SG013", "SG014", "SG015", "SG023", "SG024", "SG025", "SG026", "SG027",
+              "SG028", "SG029", "SG030"}
     assert ids_linha | extras == set(sg.RULE_INFO)

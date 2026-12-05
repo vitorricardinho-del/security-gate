@@ -260,7 +260,7 @@ esta pasta estiver publicada no GitHub, num projeto seu crie o arquivo
 ```yaml
 repos:
   - repo: https://github.com/vitorricardinho-del/security-gate
-    rev: v5.5.0
+    rev: v5.6.0
     hooks:
       - id: security-gate
 ```
@@ -372,6 +372,19 @@ Dependências vulneráveis (resumo):
 O gitleaks agora roda com `--redact` (o segredo nunca é gravado em disco
 pelo gate).
 
+### Novidades da v5.6
+
+Três regras de Flask que olham **o projeto todo**: a proteção pode estar em
+outro arquivo, e o gate procura em todos (até no modo `--changed`).
+
+| Regra | O que pega |
+|---|---|
+| SG028 | rotas POST/PUT/DELETE com login por sessão (cookie) e **sem proteção CSRF**: outro site consegue fazer o navegador do usuário logado enviar ações. Vale como proteção: `CSRFProtect`, `FlaskForm` ou `SESSION_COOKIE_SAMESITE = 'Lax'`/`'Strict'`. APIs que usam token, e não sessão, não são acusadas. |
+| SG029 | rota de **login sem limite de tentativas** (permite testar senhas sem parar). Vale `flask-limiter` no projeto ou um contador próprio de tentativas dentro da rota. |
+| SG030 | app sem **cabeçalhos de segurança** (CSP / `X-Frame-Options`). É `LOW`: avisa, mas não reprova. Vale `flask-talisman`, `after_request` ou `<meta>` de CSP no template. |
+
+Arquivos de teste (`tests/`, `test_*.py`) não entram nessas regras.
+
 ## 3. A política (o "portão" de verdade)
 
 É a regra que decide. Por padrão: **reprova se achar `HIGH` ou `CRITICAL`**,
@@ -432,6 +445,9 @@ linhas comentadas e o próprio `security_gate.py`.
 | SG025 | HIGH | `.sql`: policy `using (true)` para anon/public (MEDIUM se for só leitura ou só usuários logados alterando) |
 | SG026 | MEDIUM | `.sql`: função `security definer` sem `set search_path` |
 | SG027 | MEDIUM | `.sql`: `grant` de insert/update/delete/all para `anon` ou `public` |
+| SG028 | MEDIUM | rotas POST com login por sessão e sem proteção CSRF |
+| SG029 | MEDIUM | rota de login sem limite de tentativas |
+| SG030 | LOW | app Flask sem cabeçalhos de segurança (CSP / `X-Frame-Options`) |
 
 O SG001 também pega `app.run(` quebrado em várias linhas, e o SG004 também pega
 SQL montado numa variável antes do `execute()`.

@@ -73,7 +73,7 @@ from pathlib import Path
 from collections.abc import Callable
 from urllib.parse import quote
 
-__version__ = "5.5.0"
+__version__ = "5.6.0"
 
 # --------------------------------------------------------------------------- #
 # Saída em UTF-8 (evita erro de símbolos no terminal do Windows)
@@ -519,6 +519,9 @@ RULE_INFO.update({
     "SG025": ("HIGH", "Policy do RLS aberta para todos (using (true))"),
     "SG026": ("MEDIUM", "Função SECURITY DEFINER sem search_path fixo"),
     "SG027": ("MEDIUM", "GRANT de escrita para anon/public"),
+    "SG028": ("MEDIUM", "Rotas POST com login por sessão e sem proteção CSRF"),
+    "SG029": ("MEDIUM", "Rota de login sem limite de tentativas"),
+    "SG030": ("LOW", "App Flask sem cabeçalhos de segurança (CSP / X-Frame-Options)"),
 })
 
 
@@ -911,6 +914,117 @@ def _check_sql(texto: str, rel: str, rls_ligado: set[tuple[str, str]]) -> list[F
     return achados
 
 
+# --------------------------------------------------------------------------- #
+# Flask, olhando o projeto todo: CSRF, limite no login, cabeçalhos (SG028–SG030)
+# --------------------------------------------------------------------------- #
+FLASK_APP_RE = re.compile(r"\bFlask\(\s*__name__")
+ESCRITA_RE = re.compile(r"""methods\s*=\s*[\[(][^\])]*['"](POST|PUT|PATCH|DELETE)['"]"""
+                        r"""|@\w+\.(post|put|patch|delete)\(""", re.IGNORECASE)
+LOGIN_ROTA_RE = re.compile(r"(?i)log_?in|sign_?in|entrar|logon|autentic|authenticate|/auth\b"
+                           r"|/token\b")
+SESSAO_RE = re.compile(r"\bsession\[|\bsession\.(get|pop)\(|flask_login|login_user\(")
+CSRF_RE = re.compile(r"CSRFProtect|csrf\.init_app|FlaskForm|SeaSurf|csrf_token|X-CSRF"
+                     r"""|SESSION_COOKIE_SAMESITE['"]?\]?\s*[=:]\s*['"](?i:lax|strict)""")
+LIMITE_PROJETO_RE = re.compile(r"flask_limiter|\bLimiter\(|limiter\.limit|ratelimit", re.I)
+LIMITE_ROTA_RE = re.compile(r"(?i)tentativa|attempt|rate.?limit|bloque|lockout|too.?many")
+CABECALHOS_RE = re.compile(r"(?i)talisman|x-frame-options|content-security-policy"
+                           r"|frame-ancestors|secure_headers")
+
+
+def _rotas_flask(lines: list[str]):
+    """(linha do 1º decorator, texto dos decorators, nome da função, corpo) de cada rota."""
+    i = 0
+    while i < len(lines):
+        if not ROUTE_RE.match(lines[i]):
+            i += 1
+            continue
+        inicio, bloco = i, []
+        while i < len(lines) and not lines[i].lstrip().startswith(("def ", "async def ")):
+            bloco.append(lines[i])
+            i += 1
+        if i >= len(lines):
+            break
+        m = re.match(r"(\s*)(?:async\s+)?def\s+(\w+)", lines[i])
+        recuo, nome = len(m.group(1)), m.group(2)
+        corpo = []
+        i += 1
+        while i < len(lines):
+            linha = lines[i]
+            if linha.strip() and len(linha) - len(linha.lstrip()) <= recuo:
+                break
+            corpo.append(linha)
+            i += 1
+        yield inicio + 1, "\n".join(bloco), nome, "\n".join(corpo)
+
+
+def _eh_teste(rel: str) -> bool:
+    partes = rel.split("/")
+    return any(p in ("tests", "test") for p in partes[:-1]) or partes[-1].startswith("test_")
+
+
+def _check_flask_project(pys: list[tuple[str, str]], outros: str) -> list[Finding]:
+    """
+    Regras que só fazem sentido olhando o projeto todo (a proteção pode estar
+    em outro arquivo). pys = [(arquivo, texto)] dos .py; outros = texto dos
+    templates (para achar CSP em <meta>).
+    """
+    pys = [(rel, t) for rel, t in pys if not _eh_teste(rel)]
+    tudo = "\n".join(t for _, t in pys)
+    app_loc = None
+    escrita: list[tuple[str, int]] = []
+    logins: list[tuple[str, int, str]] = []
+    for rel, texto in pys:
+        lines = texto.splitlines()
+        if app_loc is None:
+            for n, linha in enumerate(lines, 1):
+                if FLASK_APP_RE.search(linha) and not linha.lstrip().startswith("#"):
+                    app_loc = (rel, n)
+                    break
+        for n, decorators, nome, corpo in _rotas_flask(lines):
+            if not ESCRITA_RE.search(decorators):
+                continue
+            escrita.append((rel, n))
+            caminho = " ".join(m.group(2) for m in map(ROUTE_RE.match, decorators.splitlines())
+                               if m)
+            eh_login = LOGIN_ROTA_RE.search(caminho) or LOGIN_ROTA_RE.search(nome)
+            if eh_login and not LIMITE_ROTA_RE.search(corpo):
+                logins.append((rel, n, caminho or nome))
+    if app_loc is None and not escrita:
+        return []
+
+    achados: list[Finding] = []
+
+    def add(regra, arquivo, linha, msg, fix):
+        if regra not in _CUSTOM_DISABLED:
+            achados.append(Finding(tool="custom", severity=RULE_INFO[regra][0], rule=regra,
+                                   message=msg, file=arquivo, line=linha, fix=fix))
+
+    if escrita and SESSAO_RE.search(tudo) and not CSRF_RE.search(tudo):
+        rel, n = app_loc or escrita[0]
+        add("SG028", rel, n,
+            f"{len(escrita)} rota(s) POST/PUT/DELETE usam login por sessão (cookie) e não há "
+            f"proteção CSRF: outro site pode fazer o navegador do usuário logado enviar ações",
+            "pip install flask-wtf e: from flask_wtf.csrf import CSRFProtect; CSRFProtect(app) "
+            "(e {{ csrf_token() }} nos formulários). Mínimo: "
+            "app.config['SESSION_COOKIE_SAMESITE'] = 'Lax'.")
+
+    if not LIMITE_PROJETO_RE.search(tudo):
+        for rel, n, rota in logins:
+            add("SG029", rel, n,
+                f"Rota de login '{rota}' sem limite de tentativas (permite testar senhas "
+                f"sem parar)",
+                "pip install flask-limiter e: limiter = Limiter(get_remote_address, app=app); "
+                "@limiter.limit('5 per minute') na rota de login.")
+
+    if app_loc and not CABECALHOS_RE.search(tudo) and not CABECALHOS_RE.search(outros):
+        add("SG030", app_loc[0], app_loc[1],
+            "App Flask sem cabeçalhos de segurança (Content-Security-Policy, "
+            "X-Frame-Options): fica mais exposto a XSS e a ser embutido em sites falsos",
+            "Use flask-talisman (Talisman(app)) ou um @app.after_request que defina "
+            "X-Frame-Options: DENY e Content-Security-Policy.")
+    return achados
+
+
 def git_ignored_paths(root: str) -> set[str]:
     """
     Caminhos que o .gitignore manda ignorar (pastas terminam com '/').
@@ -946,6 +1060,8 @@ def run_custom(ctx: ScanContext) -> list[Finding]:
     arquivos = (_iter_project_files(path, ctx.excludes) if ctx.changed is None
                 else _iter_changed_files(ctx))
     sqls: list[tuple[str, str]] = []
+    pys: list[tuple[str, str]] = []
+    templates: list[str] = []
     for p in arquivos:
         ext = p.suffix.lower()
         rel = _rel(p, path)
@@ -958,6 +1074,10 @@ def run_custom(ctx: ScanContext) -> list[Finding]:
         lines = texto.splitlines()
         if ext in SQL_EXT:
             sqls.append((rel, texto))
+        elif ext in PY_EXT:
+            pys.append((rel, texto))
+        elif ext in TEMPLATE_EXT:
+            templates.append(texto)
         regras = [r for r in LINE_RULES
                   if ext in r["ext"] and r["id"] not in _CUSTOM_DISABLED
                   and not (r.get("unless_file") and r["unless_file"].search(texto))]
@@ -1007,6 +1127,22 @@ def run_custom(ctx: ScanContext) -> list[Finding]:
         ligadas = _sql_rls_ligado(todos)
         for rel, texto in sqls:
             findings.extend(_check_sql(texto, rel, ligadas))
+
+    if pys and not {"SG028", "SG029", "SG030"} <= _CUSTOM_DISABLED:
+        if ctx.changed is not None:
+            # a proteção pode estar num arquivo que não mudou: lê o projeto todo
+            pys, templates = [], []
+            for p in _iter_project_files(path, ctx.excludes):
+                rel = _rel(p, path)
+                ext = p.suffix.lower()
+                if ext not in PY_EXT | TEMPLATE_EXT or _is_gitignored(rel, ctx.gitignored):
+                    continue
+                try:
+                    texto = p.read_text(encoding="utf-8", errors="ignore")
+                except OSError:
+                    continue
+                (pys.append((rel, texto)) if ext in PY_EXT else templates.append(texto))
+        findings.extend(_check_flask_project(pys, "\n".join(templates)))
 
     checar_gitignore = ctx.changed is None or any(
         Path(r).name in (".gitignore", ".env") for r in ctx.changed)
@@ -1427,6 +1563,7 @@ ISSUE_CATEGORIES = [
                                    r"|\bSG018\b")),
     ("jwt-verify", re.compile(r"(?i)verify_signature|unverified.?jwt|jwt.?none|\bSG019\b")),
     ("open-redirect", re.compile(r"(?i)open.?redirect|\bSG020\b")),
+    ("csrf", re.compile(r"(?i)\bcsrf\b|\bSG028\b")),
     ("bind-all", re.compile(r"(?i)binding to all interfaces|0\.0\.0\.0|bad.host|\bB104\b")),
     ("path-traversal", re.compile(r"(?i)path.?traversal|secure_filename|\bSG02[12]\b")),
     ("hardcoded-secret", re.compile(r"(?i)secret|password|api.?key|private.?key|\bjwt\b|token"
