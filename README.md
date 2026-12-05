@@ -1,0 +1,389 @@
+# Security Gate 🔒
+
+Portão de segurança para código. Roda várias ferramentas de teste de
+segurança sobre um projeto, junta os resultados e decide: **PASSOU** ou
+**REPROVOU**.
+
+Fluxo: `código → escanear → decidir (política) → PASS / FAIL (+ relatório)`
+
+Se reprovar, ele lista o que corrigir e termina com **exit code 1** (ótimo pra
+parar um pipeline ou um loop de correção com IA). Se passar, sai com **0**.
+
+> É uma triagem forte de segurança — pega falhas conhecidas. Não é uma garantia
+> absoluta; continue revisando o que importa.
+
+---
+
+## 1. Instalar os scanners
+
+O gate usa estas ferramentas open-source. Instale as que quiser — ele detecta
+sozinho o que existe e pula o resto.
+
+```bash
+# Atalho: instala o gate + bandit, pip-audit e semgrep de uma vez
+pip install ".[scanners]"
+
+# Python (code + dependências)
+pip install bandit pip-audit
+
+# Multi-linguagem (regras de segurança)
+pip install semgrep
+
+# Segredos vazados (API keys, tokens) — binário próprio
+# Windows: baixe em https://github.com/gitleaks/gitleaks/releases
+# Linux/Mac: brew install gitleaks  (ou baixe o binário)
+
+# Dependências Python + JavaScript — binário próprio
+# Windows: baixe o .exe em https://github.com/google/osv-scanner/releases
+#          renomeie para osv-scanner.exe e coloque numa pasta do PATH
+```
+
+| Scanner       | O que faz                                          | Precisa instalar? |
+|---------------|----------------------------------------------------|-------------------|
+| `custom`      | Regras próprias para Flask/Supabase (ver seção 6)  | **Não** (embutido) |
+| `bandit`      | Falhas no código Python                            | Sim |
+| `semgrep`     | Regras de segurança multi-linguagem                | Sim |
+| `pip-audit`   | Dependências Python com vulnerabilidade            | Sim |
+| `osv-scanner` | Dependências Python **e** JavaScript (base do Google) | Sim |
+| `gitleaks`    | Segredos vazados (API keys, senhas, tokens)        | Sim |
+
+> `pip-audit` e `osv-scanner` podem apontar a mesma vulnerabilidade de
+> biblioteca Python. Se incomodar, rode só um deles com `--only` ou no
+> `security_gate.toml`.
+
+## 2. Rodar
+
+```bash
+# escaneia a pasta atual
+python security_gate.py .
+
+# escaneia um projeto específico
+python security_gate.py /caminho/do/projeto
+
+# só alguns scanners
+python security_gate.py . --only bandit gitleaks
+
+# política mais rígida (reprova até MEDIUM)
+python security_gate.py . --fail-on MEDIUM HIGH CRITICAL
+
+# testar a lógica sem precisar instalar nada
+python security_gate.py --self-test
+```
+
+### Novidades da v2 (opcionais — sem elas funciona igual à v1)
+
+```bash
+# ignorar pastas de ruído (venv, node_modules, .git, __pycache__...)
+python security_gate.py . --exclude
+
+# ou escolher as pastas
+python security_gate.py . --exclude venv dados_teste
+
+# salvar relatório
+python security_gate.py . --report-json relatorio.json --report-md relatorio.md
+
+# gerar texto pronto pra colar na IA corrigir
+python security_gate.py . --ai-prompt              # mostra na tela
+python security_gate.py . --ai-prompt corrigir.txt # salva em arquivo
+
+# mostrar só o resultado final
+python security_gate.py . --quiet
+
+# combo recomendado pra projeto Flask
+python security_gate.py . --exclude --report-md relatorio.md --ai-prompt corrigir.txt
+```
+
+Também na v2: achados repetidos são removidos, cada achado mostra o id da
+regra (ex: `B105`, `generic-api-key`) e o terminal do Windows não quebra mais
+com os símbolos ✔/✘. A v1 ficou guardada em `security_gate_v1_backup.py`.
+
+### Novidades da v3
+
+```bash
+# criar o arquivo de configuração do projeto (uma vez por projeto)
+python security_gate.py . --init-config
+
+# depois é só rodar — ele lê o security_gate.toml sozinho
+python security_gate.py .
+
+# ver as regras próprias
+python security_gate.py --list-rules
+
+# marcar um falso alarme (sem mexer no .toml)
+python security_gate.py . --ignore SG015:app.py
+
+# rodar ignorando o security_gate.toml
+python security_gate.py . --no-config
+```
+
+A v2 ficou guardada em `security_gate_v2_backup.py`.
+
+### Novidades da v4 (opcionais — sem usar, funciona igual à v3)
+
+**Baseline: só problema NOVO reprova.** Para projetos que já existem:
+
+```bash
+# 1x: registra os problemas que já existem hoje
+python security_gate.py . --baseline-create
+
+# daqui pra frente: os antigos não reprovam, só os novos
+python security_gate.py .
+```
+
+Cria o arquivo `security_gate_baseline.json` na raiz do projeto (ele é usado
+sozinho, se existir). O gate reconhece o problema antigo mesmo que a linha
+mude de lugar, e avisa quando você corrige algum deles. Use `--no-baseline`
+para ver tudo de novo.
+
+> Crie o baseline **depois** de instalar os scanners que vai usar. Se instalar
+> um scanner novo depois, os achados dele vão contar como "novos" — rode
+> `--baseline-create` de novo.
+
+**Ignorar direto no código** (falso alarme), na própria linha ou na de cima:
+
+```python
+app.secret_key = "teste"  # gate: ignore SG002 (só no ambiente de teste)
+
+# gate: ignore SG001 -- servidor só roda local
+app.run(debug=True)
+```
+
+Sem regra (`# gate: ignore`) ignora qualquer achado da linha. Funciona com
+`#`, `//` e `<!-- -->`. Sempre escreva o motivo.
+
+**Só o que mudou** (precisa ser um repositório git):
+
+```bash
+python security_gate.py . --changed        # mudanças desde o último commit
+python security_gate.py . --changed main   # tudo que difere da branch main
+```
+
+Analisa só arquivos alterados e novos. Os scanners de dependência
+(pip-audit, osv-scanner) só rodam se `requirements.txt`, `package.json` etc.
+mudaram. Ideal para o loop do Claude Code.
+
+**Paralelo, tempo limite e modo estrito:**
+
+```bash
+python security_gate.py . --timeout 120   # corta scanner que passar de 120s
+python security_gate.py . --jobs 1        # um scanner por vez
+python security_gate.py . --strict        # scanner com erro/travado REPROVA
+```
+
+Por padrão os scanners rodam todos ao mesmo tempo, com limite de 300s cada.
+Sem `--strict`, um scanner que falha só aparece como aviso.
+
+A v3 ficou guardada em `security_gate_v3_backup.py`.
+
+### Novidades da v5 (opcionais)
+
+**Relatório HTML**: página única com veredito, números, gráfico por
+gravidade, filtros (gravidade, scanner) e busca. Funciona offline e segue o
+tema claro/escuro do sistema.
+
+```bash
+python security_gate.py . --report-html relatorio_seguranca.html
+```
+
+Abra o arquivo no navegador. Há um exemplo pronto em `exemplo_relatorio.html`.
+
+**SARIF**: o formato padrão da indústria para resultados de segurança.
+
+```bash
+python security_gate.py . --sarif security_gate.sarif
+```
+
+- **No VS Code:** instale a extensão **SARIF Viewer** (da Microsoft) e abra o
+  arquivo `.sarif`. Os problemas aparecem na lista e sublinhados no código.
+- **No GitHub:** o workflow abaixo envia o SARIF para a aba **Security**.
+
+**GitHub Actions**: o gate roda sozinho a cada push e pull request.
+
+```bash
+python security_gate.py . --init-ci
+```
+
+Cria `.github/workflows/security-gate.yml` e copia o `security_gate.py`
+para o projeto (se ainda não estiver lá). Não sobrescreve nada que já exista.
+Depois é só fazer commit e push. A cada execução o GitHub:
+
+1. instala bandit, pip-audit, semgrep, gitleaks e osv-scanner;
+2. roda o gate e mostra o resumo na página da execução;
+3. guarda o relatório HTML/Markdown/SARIF para download;
+4. envia o SARIF para a aba Security;
+5. marca o check como ❌ se o gate reprovar.
+
+> A aba **Security** do GitHub é grátis em repositório **público**. Em
+> repositório **privado** ela precisa do GitHub Code Security (pago); sem ele,
+> esse passo só mostra um aviso e todo o resto funciona normal.
+
+No `security_gate.toml` também dá para deixar fixo:
+`report_html = "relatorio_seguranca.html"` e `sarif = "security_gate.sarif"`.
+
+A v4 ficou guardada em `security_gate_v4_backup.py`.
+
+### Novidades da v5.1: projeto profissional
+
+**Instalar como comando** (opcional: o arquivo único continua funcionando
+com `python security_gate.py`):
+
+```bash
+# dentro desta pasta (analice de seguranca)
+pip install .
+
+# daí em diante, em QUALQUER pasta:
+security-gate . --exclude
+security-gate --version
+
+# instalar junto os scanners que existem no pip (bandit, pip-audit, semgrep)
+pip install ".[scanners]"
+```
+
+Para desinstalar: `pip uninstall security-gate`.
+
+**Testes automáticos** (para quem for mexer no próprio gate):
+
+```bash
+pip install ".[dev]"
+pytest            # 100+ testes
+ruff check .      # qualidade de código
+```
+
+O auto-teste rápido continua existindo: `python security_gate.py --self-test`.
+
+**pre-commit** (o gate roda sozinho antes de cada `git commit`): depois que
+esta pasta estiver publicada no GitHub, num projeto seu crie o arquivo
+`.pre-commit-config.yaml`:
+
+```yaml
+repos:
+  - repo: https://github.com/vitorricardinho-del/security-gate
+    rev: v5.2.0
+    hooks:
+      - id: security-gate
+```
+
+e rode `pip install pre-commit` e `pre-commit install` uma vez.
+
+**Estrutura do projeto:**
+
+```
+security_gate.py        o gate inteiro (um arquivo só, roda sozinho)
+pyproject.toml          instalação com pip, testes e lint
+tests/                  suíte de testes (pytest)
+README.md               este guia
+CHANGELOG.md            histórico de versões
+LICENSE                 licença MIT
+.gitignore              o que não vai pro git
+.pre-commit-hooks.yaml  integração com pre-commit
+exemplo_relatorio.html  exemplo do relatório HTML
+security_gate_v*_backup.py  versões anteriores (ficam fora do git e do pacote)
+```
+
+> Por que um arquivo só? Porque o `--init-ci` e o CI copiam e rodam o
+> `security_gate.py` direto, sem instalar nada. Dividir em vários arquivos
+> quebraria isso.
+
+### Novidades da v5.2
+
+**Achados repetidos entre scanners viram um só.** Quando o gate, o bandit e o
+semgrep apontam o mesmo problema na mesma linha (ex: a mesma SQL injection),
+o relatório mostra um item só, com a maior gravidade e a linha
+`também apontado por: bandit B608, semgrep formatted-sql-query`.
+
+```bash
+python security_gate.py . --no-group   # ver cada scanner separado, como antes
+```
+
+Ou `group = false` no `security_gate.toml`. O SARIF continua com um resultado
+por scanner, e baseline e exceções continuam valendo por scanner.
+
+**5 regras próprias novas** (SG016 a SG020): command injection, `eval`/`exec`,
+desserialização insegura, JWT sem verificação e open redirect. Veja a tabela
+na seção 6.
+
+## 3. A política (o "portão" de verdade)
+
+É a regra que decide. Por padrão: **reprova se achar `HIGH` ou `CRITICAL`**,
+e apenas avisa para `MEDIUM` / `LOW`. Mude com `--fail-on`.
+
+Severidades: `INFO < LOW < MEDIUM < HIGH < CRITICAL`
+
+## 4. Exit codes (pra usar em pipeline/loop)
+
+| Código | Significado                         |
+|--------|-------------------------------------|
+| `0`    | PASSOU                              |
+| `1`    | REPROVOU (achou algo que a política barra) |
+| `2`    | Erro de uso (caminho/severidade inválida)  |
+| `3`    | Nenhum scanner rodou (instale ao menos um) |
+
+## 5. Loop com IA (a ideia do "faz e testa")
+
+No Claude Code (ou outro agente), o ciclo fica:
+
+1. Agente gera/edita o código
+2. Roda `python security_gate.py .`
+3. Se `exit 1` → pega o relatório → corrige os pontos → volta ao passo 2
+4. `exit 0` → segue pro próximo passo (deploy, PR, etc.)
+
+## 6. Regras próprias (scanner `custom`)
+
+Feitas para erros comuns em projetos Flask + Supabase. Cada achado vem com
+uma dica de como corrigir. Ignoram sempre `venv`, `node_modules`, `.git` etc.,
+linhas comentadas e o próprio `security_gate.py`.
+
+| Regra | Gravidade | O que pega |
+|-------|-----------|------------|
+| SG001 | HIGH | `debug=True` no Flask |
+| SG002 | HIGH | `SECRET_KEY` fixa no código |
+| SG003 | HIGH | chave do Supabase escrita no código Python |
+| SG004 | HIGH | SQL montado com f-string/concatenação |
+| SG005 | HIGH | `render_template_string` com texto montado (SSTI) |
+| SG006 | MEDIUM | uso de `render_template_string` (confira) |
+| SG007 | MEDIUM | CORS aberto para qualquer site |
+| SG008 | MEDIUM | cookie de sessão sem SECURE/HTTPONLY |
+| SG009 | MEDIUM | `verify=False` (SSL desligado) |
+| SG010 | MEDIUM | `\|safe` em template Jinja (XSS) |
+| SG011 | CRITICAL | chave de API OpenAI/Gemini/Anthropic/Stripe no código |
+| SG012 | HIGH | menção a `service_role` no front-end |
+| SG013 | CRITICAL | chave **service_role** do Supabase dentro do front-end |
+| SG014 | HIGH | `.env` existe mas não está no `.gitignore` |
+| SG015 | MEDIUM | rota `/admin` sem decorator de login |
+| SG016 | HIGH | comando do sistema montado com texto (`os.system(f"...")`, `shell=True`) |
+| SG017 | HIGH | `eval`/`exec` com dado do usuário |
+| SG018 | HIGH | `pickle.loads(request...)` ou `yaml.load` sem `SafeLoader` |
+| SG019 | HIGH | verificação do JWT desligada (`verify_signature: False`, alg `none`) |
+| SG020 | MEDIUM | `redirect(request.args...)` (open redirect) |
+
+O SG001 também pega `app.run(` quebrado em várias linhas, e o SG004 também pega
+SQL montado numa variável antes do `execute()`.
+
+São regras por padrão de texto: rápidas e boas para pegar os erros mais
+comuns, mas podem dar falso alarme. Para esses casos use a lista `ignore` ou
+desligue a regra em `[custom] disable` no `security_gate.toml`.
+
+## 7. Arquivo de configuração (`security_gate.toml`)
+
+Criado com `--init-config`, fica na raiz do projeto e é lido automaticamente.
+Opções da linha de comando sempre ganham do arquivo.
+
+```toml
+[gate]
+fail_on = ["HIGH", "CRITICAL"]
+# scanners = ["custom", "bandit", "osv-scanner", "gitleaks"]
+exclude = true            # true = lista padrão (venv, node_modules, ...)
+report_md = "relatorio_seguranca.md"
+ai_prompt = "corrigir.txt"
+quiet = false
+ignore = ["SG015:app.py"] # falsos alarmes já analisados
+
+[custom]
+disable = []              # ex: ["SG006"]
+```
+
+Precisa de Python 3.11+ (ou `pip install tomli` em versões antigas).
+
+---
+
+Licença sugerida: MIT (é sua ferramenta — publique como open-source se quiser).

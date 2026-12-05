@@ -1,0 +1,2576 @@
+#!/usr/bin/env python3
+"""
+security_gate.py — Portão de Segurança (Security Gate)  v5.1
+============================================================
+
+Orquestrador que roda várias ferramentas de teste de segurança sobre um
+projeto, junta os resultados e decide: PASSOU ou REPROVOU.
+
+Fluxo:
+    código -> escanear -> decidir (política) -> PASS / FAIL (+ relatório)
+
+Se REPROVAR, lista o que corrigir e sai com código 1 (para pipeline/CI ou
+loop de correção com IA). Se PASSAR, sai com 0.
+
+Scanners:
+    - custom       -> REGRAS PRÓPRIAS p/ Flask/Supabase (embutido, não instala nada)
+    - bandit       -> falhas no código Python
+    - semgrep      -> regras de segurança multi-linguagem
+    - pip-audit    -> dependências Python com vulnerabilidade conhecida
+    - osv-scanner  -> dependências Python E JavaScript (base OSV do Google)
+    - gitleaks     -> segredos vazados (API keys, tokens, senhas)
+
+O gate detecta o que está instalado e pula o resto, avisando.
+É uma triagem forte, não uma garantia absoluta.
+
+Uso:
+    python security_gate.py <caminho_do_projeto>
+    python security_gate.py . --exclude --ai-prompt corrigir.txt
+    python security_gate.py . --init-config          (cria security_gate.toml)
+    python security_gate.py --list-rules             (mostra as regras próprias)
+    python security_gate.py --self-test              (testa a lógica sem scanners)
+
+Novidades da v4 (todas OPCIONAIS — sem usar, funciona igual à v3):
+    --baseline-create          registra os problemas que JÁ existem; depois disso
+                               só problemas NOVOS reprovam
+    # gate: ignore SG001       comentário na linha (ou na linha de cima) que
+                               marca um falso alarme direto no código
+    --changed [REF]            analisa só os arquivos alterados (git)
+    --timeout N / --jobs N     scanners em paralelo, com tempo limite
+    --strict                   se um scanner der erro/estourar o tempo, REPROVA
+
+Novidades da v5 (todas OPCIONAIS):
+    --sarif resultado.sarif    formato padrão da indústria (VS Code, GitHub Security)
+    --report-html relatorio.html   página com gráfico, filtros e busca
+    --init-ci                  cria o workflow do GitHub Actions no projeto
+
+Instalação como comando (v5.1, opcional):
+    pip install .              (dentro da pasta do projeto do gate)
+    security-gate . --exclude  (funciona em qualquer pasta)
+O arquivo único continua funcionando sozinho: python security_gate.py .
+
+Opções da linha de comando sempre têm prioridade sobre o security_gate.toml.
+"""
+
+import argparse
+import base64
+import contextlib
+import hashlib
+import html
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import asdict, dataclass, field
+from datetime import datetime
+from pathlib import Path
+from collections.abc import Callable
+from urllib.parse import quote
+
+__version__ = "5.2.0"
+
+# --------------------------------------------------------------------------- #
+# Saída em UTF-8 (evita erro de símbolos no terminal do Windows)
+# --------------------------------------------------------------------------- #
+for _stream in (sys.stdout, sys.stderr):
+    with contextlib.suppress(AttributeError, ValueError):
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+
+# --------------------------------------------------------------------------- #
+# Constantes
+# --------------------------------------------------------------------------- #
+SEVERITY_ORDER = {"INFO": 0, "LOW": 1, "MEDIUM": 2, "HIGH": 3, "CRITICAL": 4}
+DEFAULT_FAIL_ON = ["HIGH", "CRITICAL"]
+CONFIG_NAME = "security_gate.toml"
+BASELINE_NAME = "security_gate_baseline.json"
+DEFAULT_TIMEOUT = 300  # segundos por scanner
+
+# Pastas que normalmente só geram ruído. Usadas com --exclude (sem nomes)
+# ou exclude = true no security_gate.toml. As regras próprias (custom)
+# SEMPRE ignoram essas pastas, para não escanear bibliotecas de terceiros.
+DEFAULT_EXCLUDES = ["venv", ".venv", "env", "node_modules", ".git",
+                    "__pycache__", "build", "dist", ".mypy_cache", ".pytest_cache"]
+
+# Arquivos de dependências (no modo --changed, os scanners de dependência
+# só rodam se algum destes mudou)
+DEP_FILES = {"requirements.txt", "requirements-dev.txt", "pyproject.toml", "poetry.lock",
+             "Pipfile", "Pipfile.lock", "setup.py", "setup.cfg", "package.json",
+             "package-lock.json", "yarn.lock", "pnpm-lock.yaml"}
+
+
+class C:
+    GREEN = "\033[92m"
+    RED = "\033[91m"
+    YELLOW = "\033[93m"
+    CYAN = "\033[96m"
+    GRAY = "\033[90m"
+    BOLD = "\033[1m"
+    END = "\033[0m"
+
+    @classmethod
+    def off(cls):
+        for k in ("GREEN", "RED", "YELLOW", "CYAN", "GRAY", "BOLD", "END"):
+            setattr(cls, k, "")
+
+
+if not sys.stdout.isatty():
+    C.off()
+
+_QUIET = False
+# Regras próprias desligadas (vem do [custom] disable do .toml)
+_CUSTOM_DISABLED: set[str] = set()
+
+
+def log(msg: str) -> None:
+    """Mensagens de progresso (somem com --quiet)."""
+    if not _QUIET:
+        print(msg)
+
+
+class GateError(Exception):
+    """Erro de uso/ambiente que deve parar o gate (exit 2)."""
+
+
+class ScannerSkip(Exception):
+    """Um scanner decidiu não rodar (ex: nada relevante mudou)."""
+
+
+# --------------------------------------------------------------------------- #
+# Modelos
+# --------------------------------------------------------------------------- #
+@dataclass
+class Finding:
+    tool: str          # qual ferramenta achou
+    severity: str      # INFO / LOW / MEDIUM / HIGH / CRITICAL
+    message: str       # descrição curta do problema
+    file: str = ""     # arquivo (relativo à raiz do projeto, após normalização)
+    line: int = 0      # linha
+    rule: str = ""     # id da regra (ex: B105, SG001, GHSA-..., generic-api-key)
+    fix: str = ""      # dica de correção (quando houver)
+    also: list["Finding"] = field(default_factory=list)  # mesmo problema, outros scanners
+
+    def sev_rank(self) -> int:
+        return SEVERITY_ORDER.get(self.severity.upper(), 0)
+
+    def location(self) -> str:
+        if not self.file:
+            return ""
+        return f"{self.file}:{self.line}" if self.line else self.file
+
+
+@dataclass
+class ScanContext:
+    """O que cada scanner recebe."""
+    root: str                          # pasta do projeto
+    excludes: list[str] = field(default_factory=list)
+    changed: list[str] | None = None   # None = projeto todo; lista = só esses arquivos
+    timeout: int = DEFAULT_TIMEOUT
+
+    def changed_abs(self, exts: set[str] | None = None) -> list[str]:
+        """Arquivos alterados (caminho completo), filtrando por extensão."""
+        if self.changed is None:
+            return []
+        saida = []
+        for rel in self.changed:
+            if exts and Path(rel).suffix.lower() not in exts:
+                continue
+            saida.append(str(Path(self.root) / rel))
+        return saida
+
+    def deps_changed(self) -> bool:
+        if self.changed is None:
+            return True
+        for rel in self.changed:
+            nome = Path(rel).name
+            if nome in DEP_FILES or (nome.startswith("requirements") and nome.endswith(".txt")):
+                return True
+        return False
+
+
+# --------------------------------------------------------------------------- #
+# Helpers
+# --------------------------------------------------------------------------- #
+def tool_available(name: str) -> bool:
+    return shutil.which(name) is not None
+
+
+def _run(cmd: list[str], timeout: int | None = None) -> subprocess.CompletedProcess:
+    """
+    Scanners saem com código != 0 quando ACHAM algo; isso não é erro.
+    Se passar do tempo limite, levanta subprocess.TimeoutExpired.
+    """
+    return subprocess.run(cmd, capture_output=True, text=True, check=False,
+                          encoding="utf-8", errors="replace", timeout=timeout)
+
+
+def _posix(p: str) -> str:
+    return p.replace("\\", "/")
+
+
+def _in_excluded(path_str: str, excludes: list[str]) -> bool:
+    if not excludes:
+        return False
+    partes = set(Path(_posix(path_str)).parts)
+    return bool(partes.intersection(excludes))
+
+
+def _normalize_file(f: str, root_abs: Path, cwd: Path) -> str:
+    """Converte o caminho que cada ferramenta devolve para 'relativo à raiz'."""
+    if not f or f.startswith("("):
+        return f
+    p = Path(f)
+    candidatos = [p] if p.is_absolute() else [root_abs / p, cwd / p]
+    for c in candidatos:
+        try:
+            if c.exists():
+                rel = os.path.relpath(c.resolve(), root_abs)
+                if not rel.startswith(".."):
+                    return _posix(rel)
+        except (OSError, ValueError):
+            continue
+    return _posix(f)
+
+
+class LineCache:
+    """Lê (uma vez só) as linhas dos arquivos do projeto."""
+
+    def __init__(self, root: str):
+        self.root = Path(root)
+        self._cache: dict[str, list[str]] = {}
+
+    def lines(self, rel: str) -> list[str]:
+        if rel not in self._cache:
+            try:
+                p = self.root / rel
+                if p.is_file() and p.stat().st_size <= 5_000_000:
+                    self._cache[rel] = p.read_text(encoding="utf-8", errors="ignore").splitlines()
+                else:
+                    self._cache[rel] = []
+            except OSError:
+                self._cache[rel] = []
+        return self._cache[rel]
+
+    def line(self, rel: str, n: int) -> str:
+        ls = self.lines(rel)
+        return ls[n - 1] if 0 < n <= len(ls) else ""
+
+
+# =========================================================================== #
+# REGRAS PRÓPRIAS (scanner "custom") — Flask / Supabase / front-end
+# =========================================================================== #
+PY_EXT = {".py"}
+FRONT_EXT = {".js", ".mjs", ".ts", ".jsx", ".tsx", ".vue", ".html", ".htm"}
+TEMPLATE_EXT = {".html", ".htm", ".jinja", ".jinja2", ".j2"}
+TEXT_EXT = PY_EXT | FRONT_EXT | TEMPLATE_EXT | {".json", ".yaml", ".yml", ".toml",
+                                                ".cfg", ".ini", ".txt", ".md"}
+MAX_FILE_BYTES = 1_000_000
+
+LINE_RULES = [
+    {
+        "id": "SG001", "sev": "HIGH", "ext": PY_EXT,
+        "re": re.compile(r"\.run\([^)]*debug\s*=\s*True"
+                         r"|^\s*(app\.)?(config\[['\"]DEBUG['\"]\]|DEBUG)\s*=\s*True"),
+        "msg": "Flask com debug=True (expõe console que executa código no servidor)",
+        "fix": "Use debug=os.getenv('FLASK_DEBUG') == '1' e nunca ligue debug em produção.",
+    },
+    {
+        "id": "SG002", "sev": "HIGH", "ext": PY_EXT,
+        "re": re.compile(r"""(?i)secret_key['"]?\]?\s*=\s*['"][^'"]{4,}['"]"""),
+        "msg": "SECRET_KEY fixa no código (permite forjar sessões/cookies)",
+        "fix": "Leia de variável de ambiente: app.secret_key = os.environ['SECRET_KEY'].",
+    },
+    {
+        "id": "SG003", "sev": "HIGH", "ext": PY_EXT,
+        "re": re.compile(r"""create_client\(\s*['"]https?://[^'"]+['"]\s*,\s*['"]eyJ"""
+                         r"""|(?i:supabase_?\w*(key|anon|service)\w*)\s*=\s*['"]eyJ[\w-]+\."""),
+        "msg": "Chave do Supabase escrita direto no código Python",
+        "fix": "Mova SUPABASE_URL e SUPABASE_KEY para o .env e use os.getenv().",
+    },
+    {
+        "id": "SG004", "sev": "HIGH", "ext": PY_EXT,
+        "re": re.compile(r"""\.execute\(\s*(f['"]|['"][^'"]*['"]\s*(%|\+|\.format))"""),
+        "msg": "SQL montado com f-string/concatenação (risco de SQL injection)",
+        "fix": "Use parâmetros: cursor.execute('... WHERE id = ?', (valor,)).",
+    },
+    {
+        "id": "SG005", "sev": "HIGH", "ext": PY_EXT,
+        "re": re.compile(r"render_template_string\(\s*(f['\"]|[^)]*\+)"),
+        "msg": "render_template_string com texto montado (risco de SSTI: execução de código)",
+        "fix": "Use render_template() com arquivo .html e passe dados como variáveis.",
+    },
+    {
+        "id": "SG006", "sev": "MEDIUM", "ext": PY_EXT,
+        "re": re.compile(r"render_template_string\("),
+        "unless": re.compile(r"render_template_string\(\s*(f['\"]|[^)]*\+)"),
+        "msg": "Uso de render_template_string (confira se não recebe dado do usuário)",
+        "fix": "Prefira render_template() com arquivo .html.",
+    },
+    {
+        "id": "SG007", "sev": "MEDIUM", "ext": PY_EXT,
+        "re": re.compile(r"""CORS\(\s*\w+\s*\)|origins\s*=\s*['"]\*['"]"""),
+        "msg": "CORS aberto para qualquer site",
+        "fix": "Restrinja: CORS(app, origins=['https://seu-dominio.com']).",
+    },
+    {
+        "id": "SG008", "sev": "MEDIUM", "ext": PY_EXT,
+        "re": re.compile(r"""SESSION_COOKIE_(SECURE|HTTPONLY)['"]?\]?\s*=\s*False"""),
+        "msg": "Cookie de sessão sem proteção (SECURE/HTTPONLY = False)",
+        "fix": "Em produção use SESSION_COOKIE_SECURE = True e SESSION_COOKIE_HTTPONLY = True.",
+    },
+    {
+        "id": "SG009", "sev": "MEDIUM", "ext": PY_EXT,
+        "re": re.compile(r"verify\s*=\s*False"),
+        "unless": re.compile(r"jwt\.decode\("),  # isso é o SG019
+        "msg": "Verificação de certificado SSL desligada (verify=False)",
+        "fix": "Remova verify=False; se for certificado próprio, aponte verify='caminho/ca.pem'.",
+    },
+    {
+        "id": "SG010", "sev": "MEDIUM", "ext": TEMPLATE_EXT,
+        "re": re.compile(r"\|\s*safe\b"),
+        "msg": "Filtro |safe no template (desliga a proteção contra XSS)",
+        "fix": "Só use |safe em conteúdo que você mesmo gerou, nunca em texto do usuário.",
+    },
+    {
+        "id": "SG011", "sev": "CRITICAL", "ext": TEXT_EXT,
+        "re": re.compile(r"(sk-(proj-)?[A-Za-z0-9_-]{20,}|AIza[0-9A-Za-z_-]{35}"
+                         r"|sk_live_[0-9a-zA-Z]{20,}|sk-ant-[A-Za-z0-9_-]{20,})"),
+        "msg": "Chave de API (OpenAI/Gemini/Anthropic/Stripe) escrita no código",
+        "fix": "Revogue essa chave no painel do serviço, gere outra e guarde só no .env.",
+    },
+    {
+        "id": "SG012", "sev": "HIGH", "ext": FRONT_EXT,
+        "re": re.compile(r"service_role"),
+        "msg": "Menção a service_role no front-end (essa chave nunca pode ir pro navegador)",
+        "fix": "No front-end use só a chave anon + RLS ligado; service_role fica no back-end.",
+    },
+    {
+        "id": "SG016", "sev": "HIGH", "ext": PY_EXT,
+        "re": re.compile(r"""os\.(system|popen)\(\s*(f['"]|[^)]*(\+|%|\.format))"""
+                         r"""|subprocess\.\w+\(\s*(f['"]|['"][^'"]*['"]\s*(\+|%|\.format))"""
+                         r"""[^)]*shell\s*=\s*True"""),
+        "msg": "Comando do sistema montado com texto (risco de command injection)",
+        "fix": "Use subprocess.run(['programa', arg1, arg2]) com lista e sem shell=True.",
+    },
+    {
+        "id": "SG017", "sev": "HIGH", "ext": PY_EXT,
+        "re": re.compile(r"\b(eval|exec)\([^)]*(request\.|input\()"),
+        "msg": "eval/exec com dado do usuário (executa qualquer código no servidor)",
+        "fix": "Nunca use eval/exec em dado externo; para números/listas use json.loads ou "
+               "ast.literal_eval.",
+    },
+    {
+        "id": "SG018", "sev": "HIGH", "ext": PY_EXT,
+        "re": re.compile(r"pickle\.loads?\([^)]*request\."
+                         r"|yaml\.(unsafe_)?load\((?![^)]*Loader\s*=\s*(yaml\.)?C?SafeLoader)"),
+        "msg": "Desserialização insegura (pickle/yaml.load podem executar código)",
+        "fix": "Use json para dados externos; para YAML use yaml.safe_load().",
+    },
+    {
+        "id": "SG019", "sev": "HIGH", "ext": PY_EXT | FRONT_EXT,
+        "re": re.compile(r"""['"]?verify_signature['"]?\s*:\s*False"""
+                         r"""|algorithms\s*=\s*\[\s*['"]none['"]"""
+                         r"""|jwt\.decode\([^)]*verify\s*=\s*False"""),
+        "msg": "Verificação do JWT desligada (qualquer um forja um token válido)",
+        "fix": "Valide sempre: jwt.decode(token, CHAVE, algorithms=['HS256']).",
+    },
+    {
+        "id": "SG020", "sev": "MEDIUM", "ext": PY_EXT,
+        "re": re.compile(r"redirect\(\s*request\.(args|form|values)\b"),
+        "msg": "Redirect para endereço vindo do usuário (open redirect, usado em phishing)",
+        "fix": "Só redirecione para caminhos internos: confira que começa com '/' e não com '//', "
+               "ou use url_for().",
+    },
+]
+
+JWT_RE = re.compile(r"eyJ[A-Za-z0-9_-]{5,}\.eyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]+")
+ROUTE_RE = re.compile(r"""^\s*@\w+\.(route|get|post|put|delete|patch)\(\s*['"]([^'"]*)['"]""")
+AUTH_HINT_RE = re.compile(r"(?i)login|auth|require|admin_only|permission|jwt|token")
+
+RULE_INFO = {r["id"]: (r["sev"], r["msg"]) for r in LINE_RULES}
+RULE_FIX = {r["id"]: r["fix"] for r in LINE_RULES}
+RULE_INFO.update({
+    "SG013": ("CRITICAL", "Chave service_role do Supabase dentro do front-end"),
+    "SG014": ("HIGH", ".env existe mas não está no .gitignore"),
+    "SG015": ("MEDIUM", "Rota de admin sem decorator de login aparente"),
+})
+
+
+def _jwt_role(token: str) -> str:
+    """Lê o campo 'role' de um JWT (sem validar assinatura)."""
+    try:
+        payload = token.split(".")[1]
+        payload += "=" * (-len(payload) % 4)
+        data = json.loads(base64.urlsafe_b64decode(payload))
+        return str(data.get("role", ""))
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def _is_comment(line: str, ext: str) -> bool:
+    s = line.lstrip()
+    if ext in PY_EXT:
+        return s.startswith("#")
+    if ext in {".js", ".mjs", ".ts", ".jsx", ".tsx", ".vue"}:
+        return s.startswith("//") or s.startswith("*") or s.startswith("/*")
+    return False
+
+
+def _iter_project_files(root: str, excludes: list[str]):
+    pular = set(DEFAULT_EXCLUDES) | set(excludes)
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = [d for d in dirnames if d not in pular]
+        for nome in filenames:
+            if nome.startswith("security_gate"):
+                continue  # não escaneia o próprio gate (ele contém os padrões)
+            p = Path(dirpath) / nome
+            if p.suffix.lower() not in TEXT_EXT:
+                continue
+            try:
+                if p.stat().st_size > MAX_FILE_BYTES:
+                    continue
+            except OSError:
+                continue
+            yield p
+
+
+def _iter_changed_files(ctx: ScanContext):
+    pular = list(set(DEFAULT_EXCLUDES) | set(ctx.excludes))
+    for rel in ctx.changed or []:
+        p = Path(ctx.root) / rel
+        if (p.suffix.lower() not in TEXT_EXT or p.name.startswith("security_gate")
+                or _in_excluded(rel, pular) or not p.is_file()):
+            continue
+        try:
+            if p.stat().st_size > MAX_FILE_BYTES:
+                continue
+        except OSError:
+            continue
+        yield p
+
+
+def _rel(p: Path, root: str) -> str:
+    try:
+        return _posix(str(p.relative_to(root)))
+    except ValueError:
+        return str(p)
+
+
+def _check_admin_routes(lines: list[str], rel: str) -> list[Finding]:
+    """Rota com 'admin' no caminho sem decorator de login acima do def."""
+    achados = []
+    i = 0
+    while i < len(lines):
+        m = ROUTE_RE.match(lines[i])
+        if m:
+            inicio = i
+            bloco = []
+            while i < len(lines) and not lines[i].lstrip().startswith(("def ", "async def ")):
+                bloco.append(lines[i])
+                i += 1
+            rotas = [ROUTE_RE.match(b) for b in bloco]
+            tem_admin = any(r and "admin" in r.group(2).lower() for r in rotas)
+            decorators = [b for b in bloco if b.lstrip().startswith("@") and not ROUTE_RE.match(b)]
+            if tem_admin and not any(AUTH_HINT_RE.search(d) for d in decorators):
+                achados.append(Finding(
+                    tool="custom", severity="MEDIUM", rule="SG015",
+                    message="Rota de admin sem decorator de login aparente",
+                    file=rel, line=inicio + 1,
+                    fix="Proteja com @login_required (ou seu decorator de admin) "
+                        "logo abaixo do @app.route.",
+                ))
+        i += 1
+    return achados
+
+
+RUN_CALL_RE = re.compile(r"\.run\(")
+DEBUG_TRUE_RE = re.compile(r"\bdebug\s*=\s*True\b")
+SQL_HINT_RE = re.compile(r"(?i)\b(select\b.*\bfrom|insert\s+into|update\b.*\bset|delete\s+from)\b")
+SQL_ASSIGN_RE = re.compile(
+    r"""^\s*(\w+)\s*(\+?=)\s*(f['"]|['"][^'"]*['"]\s*(%|\+|\.format)|.*\+\s*\w)""")
+PLAIN_ASSIGN_RE = re.compile(r"^\s*(\w+)\s*=[^=]")
+MAX_CALL_LINES = 20
+
+
+def _check_multiline_run(lines: list[str], rel: str) -> list[Finding]:
+    """SG001 em chamada quebrada em várias linhas: app.run(\\n  debug=True,\\n)."""
+    achados = []
+    for i, linha in enumerate(lines):
+        m = RUN_CALL_RE.search(linha)
+        if not m or linha.lstrip().startswith("#"):
+            continue
+        resto = linha[m.end():]
+        profundidade = 1 + resto.count("(") - resto.count(")")
+        if profundidade <= 0:
+            continue  # chamada fecha na mesma linha: a regra de linha já cuida
+        for j in range(i + 1, min(i + 1 + MAX_CALL_LINES, len(lines))):
+            prox = lines[j]
+            if prox.lstrip().startswith("#"):
+                continue
+            codigo = prox.split("#", 1)[0]
+            if DEBUG_TRUE_RE.search(codigo):
+                achados.append(Finding(
+                    tool="custom", severity="HIGH", rule="SG001",
+                    message=RULE_INFO["SG001"][1], file=rel, line=i + 1,
+                    fix=RULE_FIX["SG001"],
+                ))
+                break
+            profundidade += codigo.count("(") - codigo.count(")")
+            if profundidade <= 0:
+                break
+    return achados
+
+
+def _check_indirect_sql(lines: list[str], rel: str) -> list[Finding]:
+    """SG004 quando o SQL é montado numa variável e só depois vai pro execute()."""
+    achados = []
+    suspeitas: dict[str, int] = {}  # variável -> linha onde o SQL foi montado
+    com_sql: set[str] = set()        # variáveis que guardam SQL (mesmo constante)
+    acusados: set[tuple[str, int]] = set()
+    for n, linha in enumerate(lines, 1):
+        if linha.lstrip().startswith("#"):
+            continue
+        m = SQL_ASSIGN_RE.match(linha)
+        montado = bool(m) and (
+            ("{" in linha) if m.group(3).startswith(("f'", 'f"')) else True)
+        if montado and (SQL_HINT_RE.search(linha) or m.group(1) in com_sql | suspeitas.keys()):
+            if m.group(2) == "=":
+                suspeitas[m.group(1)] = n            # montagem nova
+            else:
+                suspeitas.setdefault(m.group(1), n)  # += continua a mesma montagem
+            com_sql.add(m.group(1))
+            continue
+        simples = PLAIN_ASSIGN_RE.match(linha)
+        if simples:
+            var = simples.group(1)
+            suspeitas.pop(var, None)  # reatribuída com algo seguro
+            if SQL_HINT_RE.search(linha):
+                com_sql.add(var)
+            else:
+                com_sql.discard(var)
+            continue
+        for var, origem in suspeitas.items():
+            if (var, origem) in acusados:
+                continue  # mesma montagem usada de novo: um achado basta
+            if re.search(r"\.execute(many)?\(\s*" + re.escape(var) + r"\s*[,)]", linha):
+                achados.append(Finding(
+                    tool="custom", severity="HIGH", rule="SG004",
+                    message=f"{RULE_INFO['SG004'][1]} — montado na linha {origem}",
+                    file=rel, line=n, fix=RULE_FIX["SG004"],
+                ))
+                acusados.add((var, origem))
+    return achados
+
+
+def _check_gitignore(root: str) -> list[Finding]:
+    raiz = Path(root)
+    if not (raiz / ".env").exists():
+        return []
+    gi = raiz / ".gitignore"
+    padroes = []
+    if gi.exists():
+        padroes = [linha_gi.strip() for linha_gi in gi.read_text(encoding="utf-8", errors="ignore").splitlines()]
+    cobre = any(p in (".env", "*.env", ".env*", "/.env", ".env.*", "**/.env") for p in padroes)
+    if cobre:
+        return []
+    return [Finding(
+        tool="custom", severity="HIGH", rule="SG014",
+        message=".env existe mas não está no .gitignore (senhas podem ir pro GitHub)",
+        file=".gitignore" if gi.exists() else "(falta .gitignore)",
+        fix="Adicione a linha .env no arquivo .gitignore.",
+    )]
+
+
+def run_custom(ctx: ScanContext) -> list[Finding]:
+    """Regras próprias para projetos Flask/Supabase. Não precisa instalar nada."""
+    path = ctx.root
+    findings: list[Finding] = []
+    arquivos = (_iter_project_files(path, ctx.excludes) if ctx.changed is None
+                else _iter_changed_files(ctx))
+    for p in arquivos:
+        ext = p.suffix.lower()
+        try:
+            texto = p.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        rel = _rel(p, path)
+        lines = texto.splitlines()
+
+        for n, linha in enumerate(lines, 1):
+            if _is_comment(linha, ext):
+                continue
+            for r in LINE_RULES:
+                if ext not in r["ext"] or r["id"] in _CUSTOM_DISABLED:
+                    continue
+                if r["re"].search(linha) and not (r.get("unless") and r["unless"].search(linha)):
+                    findings.append(Finding(
+                        tool="custom", severity=r["sev"], rule=r["id"],
+                        message=r["msg"], file=rel, line=n, fix=r["fix"],
+                    ))
+            if ext in FRONT_EXT and "SG013" not in _CUSTOM_DISABLED:
+                for tok in JWT_RE.findall(linha):
+                    if _jwt_role(tok) == "service_role":
+                        findings.append(Finding(
+                            tool="custom", severity="CRITICAL", rule="SG013",
+                            message="Chave service_role do Supabase dentro do front-end "
+                                    "(dá acesso TOTAL ao banco pra qualquer visitante)",
+                            file=rel, line=n,
+                            fix="Revogue/rotacione a chave no painel do Supabase. No front-end "
+                                "use só a chave anon com RLS ligado.",
+                        ))
+
+        if ext in PY_EXT and "SG015" not in _CUSTOM_DISABLED:
+            findings.extend(_check_admin_routes(lines, rel))
+        if ext in PY_EXT and "SG001" not in _CUSTOM_DISABLED:
+            findings.extend(_check_multiline_run(lines, rel))
+        if ext in PY_EXT and "SG004" not in _CUSTOM_DISABLED:
+            findings.extend(_check_indirect_sql(lines, rel))
+
+    checar_gitignore = ctx.changed is None or any(
+        Path(r).name in (".gitignore", ".env") for r in ctx.changed)
+    if "SG014" not in _CUSTOM_DISABLED and checar_gitignore:
+        findings.extend(_check_gitignore(path))
+    return findings
+
+
+# =========================================================================== #
+# Runners das ferramentas externas
+# =========================================================================== #
+def run_bandit(ctx: ScanContext) -> list[Finding]:
+    if ctx.changed is not None:
+        alvos = ctx.changed_abs(PY_EXT)
+        if not alvos:
+            raise ScannerSkip("nenhum arquivo .py mudou")
+        cmd = ["bandit", "-f", "json", "-q", *alvos]
+    else:
+        cmd = ["bandit", "-r", ctx.root, "-f", "json", "-q"]
+        if ctx.excludes:
+            padroes = []
+            for d in ctx.excludes:
+                padroes += [f"*/{d}/*", f"*\\{d}\\*", f"./{d}"]
+            cmd += ["-x", ",".join(padroes)]
+    cp = _run(cmd, ctx.timeout)
+    findings: list[Finding] = []
+    try:
+        data = json.loads(cp.stdout or "{}")
+    except json.JSONDecodeError:
+        return findings
+    mapa = {"LOW": "LOW", "MEDIUM": "MEDIUM", "HIGH": "HIGH"}
+    for r in data.get("results", []):
+        findings.append(Finding(
+            tool="bandit",
+            severity=mapa.get(str(r.get("issue_severity", "LOW")).upper(), "LOW"),
+            message=r.get("issue_text", "problema de segurança"),
+            file=r.get("filename", ""),
+            line=r.get("line_number", 0),
+            rule=r.get("test_id", ""),
+        ))
+    return findings
+
+
+def run_pip_audit(ctx: ScanContext) -> list[Finding]:
+    if not ctx.deps_changed():
+        raise ScannerSkip("nenhuma dependência mudou")
+    req = Path(ctx.root) / "requirements.txt"
+    if ctx.changed is not None and not req.exists():
+        raise ScannerSkip("sem requirements.txt para auditar")
+    cmd = (["pip-audit", "-r", str(req), "-f", "json"] if req.exists()
+           else ["pip-audit", "-f", "json"])
+    cp = _run(cmd, ctx.timeout)
+    findings: list[Finding] = []
+    try:
+        data = json.loads(cp.stdout or "{}")
+    except json.JSONDecodeError:
+        return findings
+    deps = data.get("dependencies", []) if isinstance(data, dict) else data
+    for dep in deps:
+        name = dep.get("name", "?")
+        versao = dep.get("version", "")
+        for vuln in dep.get("vulns", []) or []:
+            vid = vuln.get("id", "vuln")
+            fixv = ", ".join(vuln.get("fix_versions", []) or [])
+            msg = f"{name} {versao}: {vid} — dependência vulnerável"
+            if fixv:
+                msg += f" (corrigido em {fixv})"
+            findings.append(Finding(
+                tool="pip-audit", severity="HIGH", message=msg,
+                file="requirements.txt" if req.exists() else "(ambiente)",
+                rule=vid,
+                fix=f"Atualize {name} para {fixv}." if fixv else "",
+            ))
+    return findings
+
+
+def _cvss_to_sev(score) -> str:
+    try:
+        s = float(score)
+    except (TypeError, ValueError):
+        return ""
+    if s >= 9.0:
+        return "CRITICAL"
+    if s >= 7.0:
+        return "HIGH"
+    if s >= 4.0:
+        return "MEDIUM"
+    if s > 0:
+        return "LOW"
+    return ""
+
+
+def parse_osv_json(data: dict, excludes: list[str]) -> list[Finding]:
+    """Converte a saída JSON do osv-scanner em Findings (um por grupo de vuln)."""
+    findings: list[Finding] = []
+    gh_map = {"CRITICAL": "CRITICAL", "HIGH": "HIGH", "MODERATE": "MEDIUM",
+              "MEDIUM": "MEDIUM", "LOW": "LOW"}
+    for res in data.get("results", []) or []:
+        origem = (res.get("source") or {}).get("path", "")
+        if _in_excluded(origem, excludes):
+            continue
+        for pkg in res.get("packages", []) or []:
+            info = pkg.get("package", {}) or {}
+            nome, versao = info.get("name", "?"), info.get("version", "")
+            eco = info.get("ecosystem", "")
+            vulns = {v.get("id"): v for v in pkg.get("vulnerabilities", []) or []}
+            grupos = pkg.get("groups") or [{"ids": [vid]} for vid in vulns]
+            for g in grupos:
+                ids = g.get("ids", []) or []
+                if not ids:
+                    continue
+                sev = _cvss_to_sev(g.get("max_severity"))
+                if not sev:
+                    for vid in ids:
+                        ds = (vulns.get(vid, {}).get("database_specific") or {})
+                        sev = gh_map.get(str(ds.get("severity", "")).upper(), "")
+                        if sev:
+                            break
+                sev = sev or "HIGH"
+                principal = next((i for i in ids if i.startswith("GHSA")), ids[0])
+                resumo = (vulns.get(principal, {}) or {}).get("summary", "")
+                msg = f"{nome} {versao} ({eco}): {principal}"
+                if resumo:
+                    msg += f" — {resumo}"
+                findings.append(Finding(
+                    tool="osv-scanner", severity=sev, message=msg,
+                    file=origem, rule=principal,
+                    fix=f"Atualize {nome} para uma versão corrigida.",
+                ))
+    return findings
+
+
+def run_osv(ctx: ScanContext) -> list[Finding]:
+    if not ctx.deps_changed():
+        raise ScannerSkip("nenhuma dependência mudou")
+    for cmd in (["osv-scanner", "scan", "source", "-r", "--format", "json", ctx.root],
+                ["osv-scanner", "--format", "json", "-r", ctx.root]):
+        cp = _run(cmd, ctx.timeout)
+        try:
+            data = json.loads(cp.stdout or "")
+        except json.JSONDecodeError:
+            continue
+        return parse_osv_json(data, ctx.excludes)
+    return []
+
+
+def run_gitleaks(ctx: ScanContext) -> list[Finding]:
+    with tempfile.NamedTemporaryFile(suffix=".json", delete=False) as tf:
+        report = tf.name
+    try:
+        _run(["gitleaks", "detect", "--source", ctx.root, "--no-git",
+              "--report-format", "json", "--report-path", report], ctx.timeout)
+        try:
+            data = json.loads(Path(report).read_text(encoding="utf-8") or "[]")
+        except (json.JSONDecodeError, FileNotFoundError):
+            data = []
+    finally:
+        Path(report).unlink(missing_ok=True)
+    findings: list[Finding] = []
+    for leak in data or []:
+        arquivo = leak.get("File", "")
+        if _in_excluded(arquivo, ctx.excludes):
+            continue
+        findings.append(Finding(
+            tool="gitleaks", severity="CRITICAL",
+            message=f"segredo exposto: {leak.get('RuleID', 'secret')}",
+            file=arquivo, line=leak.get("StartLine", 0),
+            rule=leak.get("RuleID", ""),
+            fix="Revogue o segredo no serviço de origem e mova para o .env.",
+        ))
+    return findings
+
+
+def run_semgrep(ctx: ScanContext) -> list[Finding]:
+    if ctx.changed is not None:
+        alvos = ctx.changed_abs()
+        if not alvos:
+            raise ScannerSkip("nenhum arquivo mudou")
+    else:
+        alvos = [ctx.root]
+    cmd = ["semgrep", "scan", "--config", "auto", "--json", "-q"]
+    for d in ctx.excludes:
+        cmd += ["--exclude", d]
+    cmd += alvos
+    cp = _run(cmd, ctx.timeout)
+    findings: list[Finding] = []
+    try:
+        data = json.loads(cp.stdout or "{}")
+    except json.JSONDecodeError:
+        return findings
+    mapa = {"ERROR": "HIGH", "WARNING": "MEDIUM", "INFO": "LOW"}
+    for r in data.get("results", []):
+        extra = r.get("extra", {})
+        findings.append(Finding(
+            tool="semgrep",
+            severity=mapa.get(str(extra.get("severity", "INFO")).upper(), "LOW"),
+            message=extra.get("message", "problema de segurança").strip(),
+            file=r.get("path", ""),
+            line=r.get("start", {}).get("line", 0),
+            rule=r.get("check_id", ""),
+        ))
+    return findings
+
+
+# nome -> (binário no PATH ou None se embutido, função runner)
+SCANNERS: dict[str, tuple[str | None, Callable[[ScanContext], list[Finding]]]] = {
+    "custom": (None, run_custom),
+    "bandit": ("bandit", run_bandit),
+    "pip-audit": ("pip-audit", run_pip_audit),
+    "osv-scanner": ("osv-scanner", run_osv),
+    "gitleaks": ("gitleaks", run_gitleaks),
+    "semgrep": ("semgrep", run_semgrep),
+}
+
+
+# =========================================================================== #
+# Git: arquivos alterados (modo --changed)
+# =========================================================================== #
+def git_changed_files(root: str, ref: str, excludes: list[str]) -> list[str]:
+    """Arquivos alterados em relação a REF + arquivos novos não rastreados."""
+    if not tool_available("git"):
+        raise GateError("o modo --changed precisa do git instalado.")
+    base = ["git", "-c", "core.quotePath=false", "-C", root]
+    ok = _run(base + ["rev-parse", "--is-inside-work-tree"], 60)
+    if ok.returncode != 0 or ok.stdout.strip() != "true":
+        raise GateError(f"'{root}' não é um repositório git (rode 'git init' "
+                        f"ou use sem --changed).")
+    diff = _run(base + ["diff", "--name-only", "--relative", ref], 60)
+    if diff.returncode != 0:
+        if ref == "HEAD":
+            # repositório sem nenhum commit ainda: tudo é novo
+            diff = _run(base + ["ls-files", "--cached", "--others", "--exclude-standard"], 60)
+        else:
+            raise GateError(f"referência git inválida: '{ref}'.")
+    novos = _run(base + ["ls-files", "--others", "--exclude-standard"], 60)
+    nomes = set()
+    for bruta in (diff.stdout + "\n" + novos.stdout).splitlines():
+        linha = _posix(bruta.strip())
+        if not linha or _in_excluded(linha, excludes):
+            continue
+        if (Path(root) / linha).is_file():   # ignora arquivos apagados
+            nomes.add(linha)
+    return sorted(nomes)
+
+
+# =========================================================================== #
+# Exceções no código (# gate: ignore) e baseline
+# =========================================================================== #
+INLINE_RE = re.compile(r"gate:\s*ignore\b(.*)", re.IGNORECASE)
+COMMENT_STARTS = ("#", "//", "<!--", "/*", "*", "{#")
+
+
+def _parse_inline(texto: str) -> set[str] | None:
+    """
+    Devolve None se a linha não tem 'gate: ignore'.
+    Devolve set() se ignora tudo, ou {'SG001', ...} se só algumas regras.
+    O motivo pode vir depois de '(' ou '--':  # gate: ignore SG001 (é teste)
+    """
+    m = INLINE_RE.search(texto)
+    if not m:
+        return None
+    resto = re.split(r"\(|--|—|-->|\*/|#}", m.group(1), maxsplit=1)[0]
+    return {t for t in re.split(r"[\s,]+", resto.strip()) if t}
+
+
+def apply_inline_ignores(findings: list[Finding], cache: LineCache) -> tuple[list[Finding], int]:
+    mantidos, removidos = [], 0
+    for f in findings:
+        regras = None
+        if f.file and f.line and not f.file.startswith("("):
+            regras = _parse_inline(cache.line(f.file, f.line))
+            if regras is None and f.line > 1:
+                anterior = cache.line(f.file, f.line - 1)
+                if anterior.lstrip().startswith(COMMENT_STARTS):
+                    regras = _parse_inline(anterior)
+        if regras is not None and (not regras or f.rule in regras):
+            removidos += 1
+        else:
+            mantidos.append(f)
+    return mantidos, removidos
+
+
+def fingerprint(f: Finding, cache: LineCache) -> str:
+    """
+    Identidade estável de um achado: NÃO usa o número da linha (que muda
+    quando você acrescenta código acima), e sim o conteúdo da linha.
+    """
+    conteudo = ""
+    if f.file and f.line and not f.file.startswith("("):
+        conteudo = " ".join(cache.line(f.file, f.line).split())
+    base = f"{f.tool}|{f.rule}|{f.file}|{conteudo or f.message}"
+    return hashlib.sha1(base.encode("utf-8")).hexdigest()[:16]
+
+
+def save_baseline(path: str, findings: list[Finding], cache: LineCache) -> None:
+    dados = {
+        "versao_gate": __version__,
+        "criado_em": datetime.now().isoformat(timespec="seconds"),
+        "explicacao": "Problemas que já existiam quando o baseline foi criado. "
+                      "Eles não reprovam o gate; só problemas novos reprovam.",
+        "total": len(findings),
+        "achados": [{"fingerprint": fingerprint(f, cache), "tool": f.tool, "rule": f.rule,
+                     "severity": f.severity, "file": f.file, "line": f.line,
+                     "message": f.message} for f in findings],
+    }
+    Path(path).write_text(json.dumps(dados, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def load_baseline(path: str) -> Counter:
+    dados = json.loads(Path(path).read_text(encoding="utf-8"))
+    return Counter(a["fingerprint"] for a in dados.get("achados", []))
+
+
+def apply_baseline(findings: list[Finding], baseline: Counter,
+                   cache: LineCache) -> tuple[list[Finding], int, int]:
+    """Retorna (novos, quantos_ja_existiam, quantos_do_baseline_sumiram)."""
+    restante = Counter(baseline)
+    novos, antigos = [], 0
+    for f in findings:
+        fp = fingerprint(f, cache)
+        if restante[fp] > 0:
+            restante[fp] -= 1
+            antigos += 1
+        else:
+            novos.append(f)
+    resolvidos = sum(v for v in restante.values() if v > 0)
+    return novos, antigos, resolvidos
+
+
+# =========================================================================== #
+# Núcleo do gate
+# =========================================================================== #
+@dataclass
+class GateResult:
+    findings: list[Finding] = field(default_factory=list)
+    ran: list[str] = field(default_factory=list)
+    skipped: list[str] = field(default_factory=list)
+    failed: list[str] = field(default_factory=list)
+    ignored_count: int = 0        # removidos pela lista ignore (.toml / --ignore)
+    inline_ignored: int = 0       # removidos por "# gate: ignore" no código
+    baseline_count: int = 0       # já existiam (baseline)
+    baseline_resolved: int = 0    # estavam no baseline e sumiram
+    baseline_file: str = ""
+    changed_info: str = ""        # descrição do modo --changed
+    strict: bool = False
+    strict_failed: bool = False
+    timings: dict = field(default_factory=dict)
+    total_seconds: float = 0.0
+    passed: bool = True
+    target: str = ""
+    fail_on: list[str] = field(default_factory=list)
+    timestamp: str = ""
+
+
+def apply_policy(findings: list[Finding], fail_on: list[str]) -> bool:
+    """True se PASSOU (nenhum achado nas severidades que reprovam)."""
+    gatilho = {s.upper() for s in fail_on}
+    return not any(f.severity.upper() in gatilho for f in findings)
+
+
+def dedupe(findings: list[Finding]) -> list[Finding]:
+    vistos, unicos = set(), []
+    for f in findings:
+        chave = (f.tool, f.file, f.line, f.message)
+        if chave not in vistos:
+            vistos.add(chave)
+            unicos.append(f)
+    return unicos
+
+
+# Categorias de problema: achados de scanners diferentes na MESMA linha e na
+# MESMA categoria são o mesmo problema e viram um só item no relatório.
+ISSUE_CATEGORIES = [
+    ("sql-injection", re.compile(r"(?i)\bsql\b|\bB608\b|\bSG004\b")),
+    ("flask-debug", re.compile(r"(?i)debug\s*=\s*True|debug-enabled|\bB201\b|\bSG001\b")),
+    ("tls-verify", re.compile(r"(?i)verify\s*=\s*False|cert\w*[ -](validation|verification|check)"
+                              r"|\bB501\b|\bSG009\b")),
+    ("ssti", re.compile(r"(?i)render_template_string|render-template-string|template.injection"
+                        r"|\bSG00[56]\b")),
+    ("shell-injection", re.compile(r"(?i)shell\s*=\s*True|subprocess|os\.system|command.injection"
+                                   r"|\bB60[2-7]\b|\bSG016\b")),
+    ("code-eval", re.compile(r"(?i)\beval\b|\bexec\b|\bB307\b|\bB102\b|\bSG017\b")),
+    ("deserialization", re.compile(r"(?i)pickle|yaml\.load|unsafe.?load|\bB30[1-3]\b|\bB506\b"
+                                   r"|\bSG018\b")),
+    ("jwt-verify", re.compile(r"(?i)verify_signature|unverified.?jwt|jwt.?none|\bSG019\b")),
+    ("open-redirect", re.compile(r"(?i)open.?redirect|\bSG020\b")),
+    ("hardcoded-secret", re.compile(r"(?i)secret|password|api.?key|private.?key|\bjwt\b|token"
+                                    r"|\bB10[5-7]\b|\bSG00[23]\b|\bSG01[13]\b")),
+]
+
+
+def issue_category(f: Finding) -> str:
+    texto = f"{f.rule} {f.message}"
+    return next((nome for nome, rx in ISSUE_CATEGORIES if rx.search(texto)), "")
+
+
+def _primary_rank(f: Finding):
+    """Quem representa o grupo: o mais grave; no empate, o que tem dica de correção."""
+    ordem = list(SCANNERS)
+    return (-f.sev_rank(), 0 if f.fix else 1,
+            ordem.index(f.tool) if f.tool in ordem else len(ordem))
+
+
+def group_findings(findings: list[Finding]) -> list[Finding]:
+    """
+    Junta o mesmo problema apontado por scanners diferentes (mesmo arquivo, linha
+    e categoria). O item que fica guarda os outros em .also; a gravidade é a maior.
+    """
+    grupos: dict[tuple, list[Finding]] = {}
+    saida: list[Finding | tuple] = []
+    for f in findings:
+        cat = issue_category(f) if f.file and f.line else ""
+        if not cat:
+            saida.append(f)
+            continue
+        chave = (f.file, f.line, cat)
+        if chave not in grupos:
+            grupos[chave] = []
+            saida.append(chave)
+        grupos[chave].append(f)
+
+    resultado = []
+    for item in saida:
+        if isinstance(item, Finding):
+            resultado.append(item)
+            continue
+        membros = sorted(grupos[item], key=_primary_rank)
+        if len({m.tool for m in membros}) < 2:
+            resultado.extend(membros)  # só um scanner: nada a juntar
+            continue
+        principal, outros = membros[0], membros[1:]
+        principal.also = [*principal.also, *outros]
+        if not principal.fix:
+            principal.fix = next((m.fix for m in outros if m.fix), "")
+        resultado.append(principal)
+    return resultado
+
+
+def flatten_findings(findings: list[Finding]) -> list[Finding]:
+    """Desfaz o agrupamento (um item por scanner), para SARIF e afins."""
+    plano = []
+    for f in findings:
+        plano.append(f)
+        plano.extend(flatten_findings(f.also))
+    return plano
+
+
+def also_text(f: Finding) -> str:
+    """'bandit B608, semgrep formatted-sql-query' (nome curto da regra)."""
+    nomes = (f"{o.tool} {o.rule.rsplit('.', 1)[-1]}".strip() for o in f.also)
+    return ", ".join(dict.fromkeys(nomes))  # sem repetir, na ordem
+
+
+def apply_ignore(findings: list[Finding], ignore: list[str]) -> tuple[list[Finding], int]:
+    """
+    Remove falsos alarmes da lista ignore. Cada item pode ser:
+      "B101"                  -> ignora essa regra em todo lugar
+      "SG001:app.py"          -> ignora essa regra só nesse arquivo
+      "SG001:app.py:12"       -> ignora essa regra só nessa linha
+    """
+    if not ignore:
+        return findings, 0
+    regras = []
+    for item in ignore:
+        partes = str(item).split(":")
+        regra = partes[0].strip()
+        arq = _posix(partes[1].strip()) if len(partes) > 1 else ""
+        lin = int(partes[2]) if len(partes) > 2 and partes[2].strip().isdigit() else 0
+        regras.append((regra, arq, lin))
+    mantidos, removidos = [], 0
+    for f in findings:
+        arq_f = _posix(f.file)
+        bate = any(
+            f.rule == regra
+            and (not arq or arq_f.endswith(arq))
+            and (not lin or f.line == lin)
+            for regra, arq, lin in regras
+        )
+        if bate:
+            removidos += 1
+        else:
+            mantidos.append(f)
+    return mantidos, removidos
+
+
+def _sort_key(f: Finding):
+    return (-f.sev_rank(), f.tool, f.file, f.line)
+
+
+def run_gate(ctx: ScanContext, fail_on: list[str], only: list[str] | None,
+             ignore: list[str] | None = None, baseline: Counter | None = None,
+             strict: bool = False, jobs: int | None = None, group: bool = True) -> GateResult:
+    inicio = time.perf_counter()
+    result = GateResult(target=ctx.root, fail_on=fail_on, strict=strict,
+                        timestamp=datetime.now().isoformat(timespec="seconds"))
+    escolhidos = only if only else list(SCANNERS.keys())
+
+    # Quem vai rodar
+    fila: list[str] = []
+    for nome in escolhidos:
+        if nome not in SCANNERS:
+            log(f"{C.YELLOW}aviso:{C.END} scanner desconhecido '{nome}', ignorando. "
+                f"Opções: {', '.join(SCANNERS)}")
+            continue
+        binario, _ = SCANNERS[nome]
+        if binario and not tool_available(binario):
+            result.skipped.append(f"{nome} (não instalado)")
+            log(f"{C.GRAY}[gate] {nome}: não instalado — pulando{C.END}")
+            continue
+        fila.append(nome)
+
+    if fila:
+        workers = max(1, min(jobs or len(fila), len(fila)))
+        modo = "em paralelo" if workers > 1 else "um por vez"
+        log(f"{C.CYAN}[gate] rodando {modo}: {', '.join(fila)}  "
+            f"(tempo limite: {ctx.timeout}s cada){C.END}")
+
+    def _executar(nome: str):
+        t0 = time.perf_counter()
+        try:
+            return nome, SCANNERS[nome][1](ctx), None, time.perf_counter() - t0
+        except Exception as e:  # noqa: BLE001
+            return nome, None, e, time.perf_counter() - t0
+
+    brutos: list[Finding] = []
+    if fila:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futuros = [pool.submit(_executar, n) for n in fila]
+            for fut in as_completed(futuros):
+                nome, achados, erro, dur = fut.result()
+                result.timings[nome] = round(dur, 2)
+                if isinstance(erro, ScannerSkip):
+                    result.skipped.append(f"{nome} ({erro})")
+                    log(f"{C.GRAY}[gate] {nome}: pulado — {erro}{C.END}")
+                elif isinstance(erro, subprocess.TimeoutExpired):
+                    result.failed.append(f"{nome} (tempo esgotado: {ctx.timeout}s)")
+                    log(f"{C.YELLOW}[gate] {nome}: tempo esgotado ({ctx.timeout}s){C.END}")
+                elif erro is not None:
+                    result.failed.append(f"{nome} ({erro})")
+                    log(f"{C.YELLOW}[gate] {nome}: falhou ao executar — {erro}{C.END}")
+                else:
+                    result.ran.append(nome)
+                    brutos.extend(achados or [])
+                    log(f"{C.GRAY}[gate] {nome}: {len(achados or [])} achado(s) "
+                        f"({dur:.1f}s){C.END}")
+    # ordem estável na lista de scanners
+    result.ran.sort(key=lambda n: list(SCANNERS).index(n))
+
+    # Caminhos padronizados (relativos à raiz do projeto)
+    root_abs = Path(ctx.root).resolve()
+    cwd = Path.cwd()
+    for f in brutos:
+        f.file = _normalize_file(f.file, root_abs, cwd)
+
+    # Modo --changed: fica só o que está nos arquivos alterados
+    if ctx.changed is not None:
+        alterados = set(ctx.changed)
+        brutos = [f for f in brutos if f.file in alterados]
+
+    cache = LineCache(ctx.root)
+    achados = dedupe(brutos)
+    achados, result.inline_ignored = apply_inline_ignores(achados, cache)
+    achados, result.ignored_count = apply_ignore(achados, ignore or [])
+    if baseline is not None:
+        achados, result.baseline_count, resolvidos = apply_baseline(achados, baseline, cache)
+        # no modo --changed, nem tudo foi analisado; "resolvidos" não faz sentido
+        result.baseline_resolved = resolvidos if ctx.changed is None else 0
+
+    # agrupa só no fim: baseline e exceções continuam valendo por scanner
+    if group:
+        achados = group_findings(achados)
+    achados.sort(key=_sort_key)
+    result.findings = achados
+    result.passed = apply_policy(achados, fail_on)
+    if strict and result.failed:
+        result.passed = False
+        result.strict_failed = True
+    result.total_seconds = round(time.perf_counter() - inicio, 2)
+    return result
+
+
+# =========================================================================== #
+# Saídas: terminal, JSON, Markdown, prompt para IA
+# =========================================================================== #
+def count_by_severity(findings: list[Finding]) -> dict[str, int]:
+    contagem = {s: 0 for s in SEVERITY_ORDER}
+    for f in findings:
+        contagem[f.severity.upper()] = contagem.get(f.severity.upper(), 0) + 1
+    return contagem
+
+
+def print_report(result: GateResult, fail_on: list[str]) -> None:
+    contagem = count_by_severity(result.findings)
+    resumo = "  ".join(f"{s}:{contagem[s]}"
+                       for s in ("CRITICAL", "HIGH", "MEDIUM", "LOW", "INFO"))
+
+    if not _QUIET:
+        print()
+        print(f"{C.BOLD}================ RELATÓRIO DO SECURITY GATE ================{C.END}")
+        if result.changed_info:
+            print(f"Modo: {result.changed_info}")
+        print(f"Scanners executados: {', '.join(result.ran) or '(nenhum)'}")
+        if result.skipped:
+            print(f"{C.GRAY}Pulados: {', '.join(result.skipped)}{C.END}")
+        if result.failed:
+            print(f"{C.YELLOW}Com erro: {', '.join(result.failed)}{C.END}")
+        print(f"Total de achados: {len(result.findings)}   [{resumo}]")
+        juntados = sum(len(f.also) for f in result.findings)
+        if juntados:
+            print(f"{C.GRAY}Repetidos entre scanners (juntados): {juntados} — use --no-group "
+                  f"para ver separado{C.END}")
+        if result.baseline_count or result.baseline_file:
+            print(f"{C.GRAY}Já existiam (baseline, não reprovam): {result.baseline_count}{C.END}")
+        if result.baseline_resolved:
+            print(f"{C.GREEN}Do baseline, {result.baseline_resolved} problema(s) já foram "
+                  f"corrigidos — rode --baseline-create para atualizar.{C.END}")
+        if result.inline_ignored:
+            print(f"{C.GRAY}Ignorados no código (gate: ignore): {result.inline_ignored}{C.END}")
+        if result.ignored_count:
+            print(f"{C.GRAY}Ignorados pela lista de exceções: {result.ignored_count}{C.END}")
+        politica = f"reprova se houver {', '.join(fail_on)}"
+        if result.strict:
+            politica += " — modo estrito (scanner com erro também reprova)"
+        print(f"Política: {politica}")
+        print(f"{C.GRAY}Tempo total: {result.total_seconds:.1f}s{C.END}")
+        print(f"{C.GRAY}-----------------------------------------------------------{C.END}")
+        for f in result.findings:
+            cor = C.RED if f.sev_rank() >= SEVERITY_ORDER["HIGH"] else C.YELLOW
+            regra = f" [{f.rule}]" if f.rule else ""
+            print(f"  {cor}[{f.severity:<8}]{C.END} ({f.tool}){regra} {f.message}")
+            if f.location():
+                print(f"             {C.GRAY}{f.location()}{C.END}")
+            if f.also:
+                print(f"             {C.GRAY}também apontado por: {also_text(f)}{C.END}")
+            if f.fix:
+                print(f"             {C.GRAY}↳ {f.fix}{C.END}")
+        print(f"{C.GRAY}-----------------------------------------------------------{C.END}")
+
+    if result.passed:
+        print(f"RESULTADO: {C.GREEN}{C.BOLD}✔ PASSOU{C.END} — pode seguir pro próximo passo."
+              + (f"  [{resumo}]" if _QUIET else ""))
+    else:
+        motivo = ""
+        if result.strict_failed and apply_policy(result.findings, fail_on):
+            motivo = " (modo estrito: scanner com erro)"
+        if _QUIET:
+            print(f"RESULTADO: {C.RED}{C.BOLD}✘ REPROVOU{C.END}{motivo} — rode sem --quiet "
+                  f"para ver os detalhes.  [{resumo}]")
+        else:
+            print(f"RESULTADO: {C.RED}{C.BOLD}✘ REPROVOU{C.END}{motivo} — corrija os pontos "
+                  f"acima antes de seguir.")
+    if not _QUIET:
+        print(f"{C.BOLD}==========================================================={C.END}")
+
+
+def to_dict(result: GateResult) -> dict:
+    return {
+        "versao_gate": __version__,
+        "alvo": result.target,
+        "data": result.timestamp,
+        "resultado": "PASSOU" if result.passed else "REPROVOU",
+        "modo": result.changed_info or "projeto completo",
+        "politica_reprova": result.fail_on,
+        "modo_estrito": result.strict,
+        "scanners_executados": result.ran,
+        "scanners_pulados": result.skipped,
+        "scanners_com_erro": result.failed,
+        "baseline": {"arquivo": result.baseline_file,
+                     "ja_existiam": result.baseline_count,
+                     "corrigidos_desde_o_baseline": result.baseline_resolved},
+        "ignorados_no_codigo": result.inline_ignored,
+        "ignorados_por_excecao": result.ignored_count,
+        "tempo_por_scanner_s": result.timings,
+        "tempo_total_s": result.total_seconds,
+        "contagem": count_by_severity(result.findings),
+        "achados": [asdict(f) for f in result.findings],
+    }
+
+
+def to_markdown(result: GateResult) -> str:
+    c = count_by_severity(result.findings)
+    status = "✔ PASSOU" if result.passed else "✘ REPROVOU"
+    linhas = [
+        "# Relatório do Security Gate",
+        "",
+        f"- **Resultado:** {status}",
+        f"- **Alvo:** `{result.target}`",
+        f"- **Data:** {result.timestamp}",
+        f"- **Modo:** {result.changed_info or 'projeto completo'}",
+        f"- **Política:** reprova se houver {', '.join(result.fail_on)}"
+        + (" (modo estrito)" if result.strict else ""),
+        f"- **Scanners executados:** {', '.join(result.ran) or '(nenhum)'}",
+    ]
+    if result.skipped:
+        linhas.append(f"- **Pulados:** {', '.join(result.skipped)}")
+    if result.failed:
+        linhas.append(f"- **Com erro:** {', '.join(result.failed)}")
+    if result.baseline_file:
+        linhas.append(f"- **Baseline:** {result.baseline_count} já existiam (não reprovam)"
+                      + (f"; {result.baseline_resolved} corrigidos desde então"
+                         if result.baseline_resolved else ""))
+    if result.inline_ignored:
+        linhas.append(f"- **Ignorados no código (gate: ignore):** {result.inline_ignored}")
+    if result.ignored_count:
+        linhas.append(f"- **Ignorados por exceção:** {result.ignored_count}")
+    linhas.append(f"- **Tempo total:** {result.total_seconds:.1f}s")
+    linhas += [
+        "",
+        "| CRITICAL | HIGH | MEDIUM | LOW | INFO |",
+        "|---|---|---|---|---|",
+        f"| {c['CRITICAL']} | {c['HIGH']} | {c['MEDIUM']} | {c['LOW']} | {c['INFO']} |",
+        "",
+    ]
+    if result.findings:
+        linhas += ["## Achados", "",
+                   "| Severidade | Ferramenta | Regra | Local | Problema | Como corrigir |",
+                   "|---|---|---|---|---|---|"]
+        for f in result.findings:
+            msg = f.message.replace("|", "\\|").replace("\n", " ")
+            fix = (f.fix or "-").replace("|", "\\|")
+            if f.also:
+                msg += f" _(também: {also_text(f)})_".replace("|", "\\|")
+            linhas.append(f"| {f.severity} | {f.tool} | {f.rule or '-'} | "
+                          f"`{f.location() or '-'}` | {msg} | {fix} |")
+    else:
+        linhas.append("_Nenhum achado novo._" if result.baseline_file else "_Nenhum achado._")
+    return "\n".join(linhas) + "\n"
+
+
+def to_ai_prompt(result: GateResult, rerun_cmd: str = "") -> str:
+    """Texto pronto para colar numa IA (Claude, Claude Code, etc.) corrigir."""
+    gatilho = {s.upper() for s in result.fail_on}
+    bloqueiam = [f for f in result.findings if f.severity.upper() in gatilho]
+    avisos = [f for f in result.findings if f.severity.upper() not in gatilho]
+    rerun_cmd = rerun_cmd or f'python security_gate.py "{result.target}"'
+
+    if result.passed:
+        return ("O security gate PASSOU. Não há problemas bloqueantes.\n"
+                + (f"Há {len(avisos)} aviso(s) não bloqueante(s) que podem ser "
+                   "revisados depois.\n" if avisos else ""))
+
+    linhas = []
+    if not bloqueiam and result.strict_failed:
+        linhas += [
+            "O security gate REPROVOU porque um ou mais scanners não conseguiram rodar "
+            "(modo estrito):",
+            *[f"- {x}" for x in result.failed],
+            "",
+            "Verifique se a ferramenta está instalada corretamente ou aumente o tempo "
+            "limite (--timeout). Não altere o código por causa disso.",
+        ]
+        return "\n".join(linhas) + "\n"
+
+    linhas += [
+        "O security gate REPROVOU este código. Corrija os problemas abaixo.",
+        "",
+        "Regras:",
+        "- Corrija apenas o necessário para resolver cada problema.",
+        "- Não altere funcionalidades que já estão funcionando.",
+        "- Segredos (API keys, senhas) devem sair do código e ir para variáveis "
+        "de ambiente (.env) — e o .env deve estar no .gitignore.",
+        "- Se um segredo real apareceu no código, avise que ele precisa ser revogado.",
+        "- Só use '# gate: ignore REGRA (motivo)' se tiver CERTEZA de que é falso "
+        "alarme, e explique o motivo.",
+        "- Entregue os arquivos alterados completos.",
+        "",
+        f"PROBLEMAS BLOQUEANTES ({len(bloqueiam)}):",
+    ]
+    for i, f in enumerate(bloqueiam, 1):
+        regra = f" [{f.rule}]" if f.rule else ""
+        local = f" em {f.location()}" if f.location() else ""
+        linhas.append(f"{i}. [{f.severity}] ({f.tool}){regra}{local}: {f.message}")
+        if f.also:
+            linhas.append(f"   (mesmo problema, também apontado por: {also_text(f)})")
+        if f.fix:
+            linhas.append(f"   Dica: {f.fix}")
+    if avisos:
+        linhas += ["", f"AVISOS NÃO BLOQUEANTES ({len(avisos)}) — corrija se for simples:"]
+        for f in avisos:
+            local = f" em {f.location()}" if f.location() else ""
+            linhas.append(f"- [{f.severity}] ({f.tool}){local}: {f.message}")
+    linhas += [
+        "",
+        "Depois de corrigir, rode de novo:",
+        f"    {rerun_cmd}",
+        "e repita até o resultado ser PASSOU.",
+    ]
+    return "\n".join(linhas) + "\n"
+
+
+def save_text(path: str, content: str) -> None:
+    Path(path).write_text(content, encoding="utf-8")
+    log(f"{C.GRAY}[gate] salvo: {path}{C.END}")
+
+
+# =========================================================================== #
+# SARIF 2.1.0 — formato padrão de resultados de segurança
+# (VS Code "SARIF Viewer", aba Security do GitHub, Azure DevOps, etc.)
+# =========================================================================== #
+SARIF_LEVEL = {"CRITICAL": "error", "HIGH": "error", "MEDIUM": "warning",
+               "LOW": "note", "INFO": "note"}
+# Nota 0–10 que o GitHub usa para mostrar a gravidade (crítico/alto/médio/baixo)
+SARIF_SECURITY_SEVERITY = {"CRITICAL": "9.5", "HIGH": "8.0", "MEDIUM": "5.5",
+                           "LOW": "2.0", "INFO": "0.0"}
+TOOL_URLS = {
+    "bandit": "https://github.com/PyCQA/bandit",
+    "semgrep": "https://semgrep.dev",
+    "pip-audit": "https://github.com/pypa/pip-audit",
+    "osv-scanner": "https://github.com/google/osv-scanner",
+    "gitleaks": "https://github.com/gitleaks/gitleaks",
+}
+
+
+def to_sarif(result: GateResult) -> dict:
+    """Um 'run' por ferramenta, como recomenda o padrão SARIF."""
+    cache = LineCache(result.target)
+    try:
+        raiz_uri = Path(result.target).resolve().as_uri().rstrip("/") + "/"
+    except (OSError, ValueError):
+        raiz_uri = ""
+
+    por_tool: dict[str, list[Finding]] = {}
+    for f in flatten_findings(result.findings):
+        por_tool.setdefault(f.tool, []).append(f)
+
+    runs = []
+    for tool in sorted(por_tool):
+        achados = por_tool[tool]
+        regras: dict[str, dict] = {}
+        resultados = []
+        for f in achados:
+            rid = f.rule or f"{tool}-generico"
+            if rid not in regras:
+                descricao = RULE_INFO.get(rid, (None, f.message))[1] if tool == "custom" else f.message
+                regras[rid] = {
+                    "id": rid,
+                    "name": rid,
+                    "shortDescription": {"text": descricao[:200]},
+                    "fullDescription": {"text": descricao},
+                    "help": {"text": f.fix or descricao},
+                    "defaultConfiguration": {"level": SARIF_LEVEL.get(f.severity, "warning")},
+                    "properties": {
+                        "tags": ["security"],
+                        "security-severity": SARIF_SECURITY_SEVERITY.get(f.severity, "5.5"),
+                    },
+                }
+            else:
+                # a regra fica com a gravidade MAIS alta entre os achados dela
+                atual = float(regras[rid]["properties"]["security-severity"])
+                nova = float(SARIF_SECURITY_SEVERITY.get(f.severity, "5.5"))
+                if nova > atual:
+                    regras[rid]["properties"]["security-severity"] = str(nova)
+                    regras[rid]["defaultConfiguration"]["level"] = SARIF_LEVEL.get(f.severity, "warning")
+
+            texto = f.message + (f"\nComo corrigir: {f.fix}" if f.fix else "")
+            res = {
+                "ruleId": rid,
+                "ruleIndex": list(regras).index(rid),
+                "level": SARIF_LEVEL.get(f.severity, "warning"),
+                "message": {"text": texto},
+                "properties": {"severity": f.severity},
+                "partialFingerprints": {"securityGate/v1": fingerprint(f, cache)},
+            }
+            if f.file and not f.file.startswith("("):
+                local = {"physicalLocation": {"artifactLocation": {
+                    "uri": quote(_posix(f.file), safe="/"), "uriBaseId": "%SRCROOT%"}}}
+                if f.line and f.line > 0:
+                    local["physicalLocation"]["region"] = {"startLine": int(f.line)}
+                res["locations"] = [local]
+            resultados.append(res)
+
+        driver = {"name": f"security-gate/{tool}", "version": __version__,
+                  "rules": list(regras.values())}
+        if tool in TOOL_URLS:
+            driver["informationUri"] = TOOL_URLS[tool]
+        run = {
+            "tool": {"driver": driver},
+            "results": resultados,
+            "automationDetails": {"id": f"security-gate/{tool}/"},
+        }
+        if raiz_uri:
+            run["originalUriBaseIds"] = {"%SRCROOT%": {"uri": raiz_uri}}
+        runs.append(run)
+
+    if not runs:
+        # SARIF válido e "limpo": uma execução sem resultados
+        runs.append({
+            "tool": {"driver": {"name": "security-gate", "version": __version__,
+                                "rules": []}},
+            "results": [],
+            "automationDetails": {"id": "security-gate/"},
+        })
+
+    return {
+        "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+        "version": "2.1.0",
+        "runs": runs,
+    }
+
+
+# =========================================================================== #
+# Relatório HTML (arquivo único, funciona offline, claro/escuro automático)
+# =========================================================================== #
+SEV_LABEL_PT = {"CRITICAL": "Crítico", "HIGH": "Alto", "MEDIUM": "Médio",
+                "LOW": "Baixo", "INFO": "Info"}
+SEV_ICON = {"CRITICAL": "⛔", "HIGH": "▲", "MEDIUM": "◆", "LOW": "●", "INFO": "○"}
+
+HTML_CSS = """
+:root{color-scheme:light;--page:#f9f9f9;--surface:#fff;--ink:#191919;--ink2:#666;
+--grid:#e7e7e7;--axis:#c2c2c2;--ring:rgba(11,11,11,.10);
+--crit:#dc3c3d;--high:#f18a59;--med:#fbb315;--low:#8f8f8f;--info:#c2c2c2;--good:#0aac23;
+--good-ink:#006c10;--chip:#f1f1f1}
+@media (prefers-color-scheme:dark){:root{color-scheme:dark;--page:#0b0b0b;--surface:#191919;
+--ink:#efefef;--ink2:#9c9c9c;--grid:#303030;--axis:#474747;--ring:rgba(255,255,255,.10);
+--low:#8a8a8a;--info:#5a5a5a;--good-ink:#53c556;--chip:#242424}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--page);color:var(--ink);
+font:14px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif}
+.wrap{max-width:1100px;margin:0 auto;padding:28px 20px 48px}
+h1{font-size:22px;margin:0 0 4px}
+h2{font-size:15px;margin:0 0 12px}
+.sub{color:var(--ink2);font-size:13px}
+.card{background:var(--surface);border:1px solid var(--ring);border-radius:12px;padding:18px;margin-top:16px}
+.verdict{display:flex;align-items:center;gap:14px;font-size:18px;font-weight:600}
+.verdict .ico{width:40px;height:40px;border-radius:50%;display:grid;place-items:center;
+color:#fff;font-size:22px;flex:none}
+.verdict.pass .ico{background:var(--good)} .verdict.fail .ico{background:var(--crit)}
+.verdict small{display:block;font-weight:400;font-size:13px;color:var(--ink2)}
+.tiles{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:12px;margin-top:16px}
+.tile{background:var(--surface);border:1px solid var(--ring);border-radius:12px;padding:14px 16px}
+.tile .v{font-size:28px;font-weight:600;line-height:1.2}
+.tile .k{color:var(--ink2);font-size:12px}
+.grid2{display:grid;grid-template-columns:1.2fr 1fr;gap:16px}
+@media (max-width:760px){.grid2{grid-template-columns:1fr}}
+.meta{margin:0;padding:0;list-style:none;font-size:13px}
+.meta li{padding:6px 0;border-bottom:1px solid var(--grid);display:flex;gap:8px}
+.meta li:last-child{border-bottom:0}
+.meta b{min-width:150px;color:var(--ink2);font-weight:500}
+.bars{display:flex;flex-direction:column;gap:2px}
+.brow{display:grid;grid-template-columns:84px 1fr 34px;align-items:center;gap:10px;
+padding:3px 6px;border-radius:6px}
+.brow:hover{background:var(--chip)}
+.brow .lbl{color:var(--ink2);font-size:13px;text-align:right;white-space:nowrap}
+.brow .track{border-left:1px solid var(--axis);height:26px;display:flex;align-items:center}
+.brow .bar{height:16px;border-radius:0 4px 4px 0}
+.brow .val{font-weight:600;font-variant-numeric:tabular-nums}
+#tip{position:fixed;pointer-events:none;background:var(--surface);color:var(--ink);
+border:1px solid var(--ring);border-radius:8px;padding:6px 10px;font-size:12px;
+box-shadow:0 4px 14px rgba(0,0,0,.12);display:none;z-index:9}
+.filters{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-bottom:12px}
+.chipbtn{border:1px solid var(--ring);background:var(--chip);color:var(--ink);border-radius:999px;
+padding:4px 12px;font:inherit;font-size:13px;cursor:pointer;display:inline-flex;gap:6px;align-items:center}
+.chipbtn[aria-pressed=false]{opacity:.45}
+.dot{width:10px;height:10px;border-radius:50%;display:inline-block;flex:none}
+select,input[type=search]{font:inherit;font-size:13px;padding:5px 10px;border-radius:8px;
+border:1px solid var(--ring);background:var(--surface);color:var(--ink)}
+input[type=search]{flex:1;min-width:180px}
+.f{border-top:1px solid var(--grid);padding:12px 0;display:grid;grid-template-columns:110px 1fr;gap:12px}
+.f:first-of-type{border-top:0}
+.sev{display:inline-flex;align-items:center;gap:6px;font-weight:600;font-size:13px}
+.f .msg{font-weight:500}
+.f .loc{font-family:ui-monospace,Consolas,monospace;font-size:12px;color:var(--ink2);word-break:break-all}
+.f .fix{font-size:13px;color:var(--ink2);margin-top:4px}
+.tag{font-size:11px;padding:1px 8px;border-radius:999px;background:var(--chip);color:var(--ink2);margin-left:6px}
+.empty{color:var(--ink2);padding:20px 0;text-align:center}
+.warn{color:var(--ink);background:var(--chip);border-radius:8px;padding:8px 12px;font-size:13px;margin-top:8px}
+footer{color:var(--ink2);font-size:12px;margin-top:24px;text-align:center}
+@media print{.filters{display:none}.card,.tile{break-inside:avoid}}
+"""
+
+HTML_JS = """
+(function(){
+  var tip=document.getElementById('tip');
+  document.querySelectorAll('.bars .brow').forEach(function(r){
+    r.addEventListener('mousemove',function(e){
+      tip.textContent=r.getAttribute('data-tip');tip.style.display='block';
+      tip.style.left=(e.clientX+14)+'px';tip.style.top=(e.clientY+12)+'px';});
+    r.addEventListener('mouseleave',function(){tip.style.display='none';});
+  });
+  var ativos=new Set(Array.from(document.querySelectorAll('.chipbtn')).map(function(b){return b.dataset.sev;}));
+  var sel=document.getElementById('ftool'), busca=document.getElementById('fbusca'),
+      cont=document.getElementById('fcount'), vazio=document.getElementById('fvazio');
+  function aplicar(){
+    var t=sel?sel.value:'', q=(busca?busca.value:'').toLowerCase(), n=0;
+    document.querySelectorAll('.f').forEach(function(el){
+      var ok=ativos.has(el.dataset.sev)&&(!t||el.dataset.tool===t)&&
+             (!q||el.dataset.busca.indexOf(q)>=0);
+      el.hidden=!ok; if(ok)n++;});
+    if(cont)cont.textContent=n; if(vazio)vazio.hidden=n>0;
+  }
+  document.querySelectorAll('.chipbtn').forEach(function(b){
+    b.addEventListener('click',function(){
+      var on=b.getAttribute('aria-pressed')==='true';
+      b.setAttribute('aria-pressed',on?'false':'true');
+      if(on)ativos.delete(b.dataset.sev);else ativos.add(b.dataset.sev);aplicar();});
+  });
+  if(sel)sel.addEventListener('change',aplicar);
+  if(busca)busca.addEventListener('input',aplicar);
+})();
+"""
+
+
+def _sev_var(sev: str) -> str:
+    return {"CRITICAL": "--crit", "HIGH": "--high", "MEDIUM": "--med",
+            "LOW": "--low", "INFO": "--info"}.get(sev, "--low")
+
+
+def _severity_chart_html(contagem: dict[str, int]) -> str:
+    """Barras horizontais em HTML (o texto não encolhe no celular).
+    Cada barra tem nome e valor escritos — a cor nunca é a única pista."""
+    ordem = ["CRITICAL", "HIGH", "MEDIUM", "LOW", "INFO"]
+    total = sum(contagem.get(s, 0) for s in ordem)
+    maior = max([contagem.get(s, 0) for s in ordem] + [1])
+    linhas = ['<div class="bars" role="img" aria-label="Achados por gravidade: '
+              + html.escape(", ".join(f"{SEV_LABEL_PT[s]} {contagem.get(s, 0)}" for s in ordem),
+                            quote=True) + '">']
+    for sev in ordem:
+        n = contagem.get(sev, 0)
+        largura = 0 if n == 0 else max(1.5, 100 * n / maior)
+        pct = (100 * n / total) if total else 0
+        dica = f"{SEV_LABEL_PT[sev]}: {n} achado(s) — {pct:.0f}% do total"
+        barra = (f'<div class="bar" style="width:{largura:.1f}%;background:var({_sev_var(sev)})">'
+                 f'</div>' if n else "")
+        linhas.append(
+            f'<div class="brow" data-tip="{html.escape(dica, quote=True)}" aria-hidden="true">'
+            f'<span class="lbl">{SEV_ICON[sev]} {SEV_LABEL_PT[sev]}</span>'
+            f'<div class="track">{barra}</div><span class="val">{n}</span></div>')
+    linhas.append("</div>")
+    return "".join(linhas)
+
+
+def to_html(result: GateResult) -> str:
+    e = lambda s: html.escape(str(s), quote=True)  # noqa: E731 — TUDO passa por aqui
+    c = count_by_severity(result.findings)
+    gatilho = {s.upper() for s in result.fail_on}
+    bloqueantes = sum(1 for f in result.findings if f.severity.upper() in gatilho)
+    ok = result.passed
+
+    if ok:
+        titulo_v = "PASSOU"
+        sub_v = "Nenhum problema bloqueante. Pode seguir para o próximo passo."
+    elif result.strict_failed and not bloqueantes:
+        titulo_v = "REPROVOU"
+        sub_v = "Modo estrito: um ou mais scanners não conseguiram rodar."
+    else:
+        titulo_v = "REPROVOU"
+        sub_v = f"{bloqueantes} problema(s) bloqueante(s). Corrija antes de seguir."
+
+    try:
+        data_legivel = datetime.fromisoformat(result.timestamp).strftime("%d/%m/%Y %H:%M")
+    except (TypeError, ValueError):
+        data_legivel = result.timestamp
+    meta = [("Projeto", result.target), ("Data", data_legivel),
+            ("Modo", result.changed_info or "projeto completo"),
+            ("Política", "reprova se houver " + ", ".join(result.fail_on)
+             + (" (modo estrito)" if result.strict else "")),
+            ("Scanners executados", ", ".join(result.ran) or "(nenhum)")]
+    if result.skipped:
+        meta.append(("Pulados", ", ".join(result.skipped)))
+    if result.failed:
+        meta.append(("Com erro", ", ".join(result.failed)))
+    if result.baseline_file:
+        txt = f"{result.baseline_count} já existiam (não reprovam)"
+        if result.baseline_resolved:
+            txt += f"; {result.baseline_resolved} corrigido(s) desde então"
+        meta.append(("Baseline", txt))
+    if result.inline_ignored:
+        meta.append(("Ignorados no código", str(result.inline_ignored)))
+    if result.ignored_count:
+        meta.append(("Ignorados por exceção", str(result.ignored_count)))
+    meta_html = "".join(f"<li><b>{e(k)}</b><span>{e(v)}</span></li>" for k, v in meta)
+
+    tiles = [
+        ("Achados", len(result.findings)),
+        ("Bloqueantes", bloqueantes),
+        ("Scanners executados", len(result.ran)),
+        ("Tempo total", f"{result.total_seconds:.1f}s"),
+    ]
+    tiles_html = "".join(f'<div class="tile"><div class="v">{e(v)}</div>'
+                         f'<div class="k">{e(k)}</div></div>' for k, v in tiles)
+
+    presentes = [s for s in ("CRITICAL", "HIGH", "MEDIUM", "LOW", "INFO") if c.get(s)]
+    chips = "".join(
+        f'<button class="chipbtn" type="button" aria-pressed="true" data-sev="{s}">'
+        f'<span class="dot" style="background:var({_sev_var(s)})"></span>'
+        f'{e(SEV_LABEL_PT[s])} ({c[s]})</button>' for s in presentes)
+    ferramentas = sorted({f.tool for f in result.findings})
+    opc = "".join(f'<option value="{e(t)}">{e(t)}</option>' for t in ferramentas)
+
+    itens = []
+    for f in result.findings:
+        busca = " ".join([f.message, f.file, f.rule, f.tool, f.fix,
+                          *(f"{o.tool} {o.rule}" for o in f.also)]).lower()
+        bloq = '<span class="tag">bloqueia</span>' if f.severity.upper() in gatilho else ""
+        regra = f'<span class="tag">{e(f.rule)}</span>' if f.rule else ""
+        loc = f'<div class="loc">{e(f.location())}</div>' if f.location() else ""
+        fix = f'<div class="fix">↳ {e(f.fix)}</div>' if f.fix else ""
+        if f.also:
+            fix = f'<div class="loc">também apontado por: {e(also_text(f))}</div>' + fix
+        itens.append(
+            f'<div class="f" data-sev="{e(f.severity)}" data-tool="{e(f.tool)}" '
+            f'data-busca="{e(busca)}">'
+            f'<div><span class="sev"><span class="dot" style="background:var({_sev_var(f.severity)})">'
+            f'</span>{e(SEV_LABEL_PT.get(f.severity, f.severity))}</span>'
+            f'<div class="sub">{e(f.tool)}</div></div>'
+            f'<div><div class="msg">{e(f.message)}{regra}{bloq}</div>{loc}{fix}</div></div>')
+
+    if result.findings:
+        lista = (f'<div class="filters">{chips}'
+                 f'<select id="ftool" aria-label="Filtrar por scanner">'
+                 f'<option value="">Todos os scanners</option>{opc}</select>'
+                 f'<input id="fbusca" type="search" placeholder="Buscar arquivo, regra, texto…" '
+                 f'aria-label="Buscar"></div>'
+                 f'<div class="sub" style="margin-bottom:6px">Mostrando <b id="fcount">'
+                 f'{len(result.findings)}</b> de {len(result.findings)}</div>'
+                 + "".join(itens)
+                 + '<div id="fvazio" class="empty" hidden>Nenhum achado com esses filtros.</div>')
+    else:
+        lista = ('<div class="empty">Nenhum achado novo. ✔</div>' if result.baseline_file
+                 else '<div class="empty">Nenhum achado. ✔</div>')
+
+    aviso_falha = ""
+    if result.failed and not result.strict:
+        aviso_falha = ('<div class="warn">⚠ Alguns scanners não conseguiram rodar — o resultado '
+                       'pode estar incompleto. Use --strict para reprovar nesses casos.</div>')
+
+    classe = "pass" if ok else "fail"
+    icone = "✔" if ok else "✘"
+    return f"""<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Security Gate — {e(titulo_v)} — {e(Path(result.target).resolve().name or result.target)}</title>
+<style>{HTML_CSS}</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>Relatório do Security Gate</h1>
+  <div class="sub">{e(result.target)} · {e(data_legivel)} · security_gate v{e(__version__)}</div>
+
+  <div class="card">
+    <div class="verdict {classe}"><span class="ico" aria-hidden="true">{icone}</span>
+      <div>{e(titulo_v)}<small>{e(sub_v)}</small></div></div>
+    {aviso_falha}
+  </div>
+
+  <div class="tiles">{tiles_html}</div>
+
+  <div class="grid2">
+    <div class="card"><h2>Achados por gravidade</h2>{_severity_chart_html(c)}</div>
+    <div class="card"><h2>Detalhes da execução</h2><ul class="meta">{meta_html}</ul></div>
+  </div>
+
+  <div class="card"><h2>Achados</h2>{lista}</div>
+
+  <footer>Gerado pelo Security Gate — triagem automática de segurança.
+  Não substitui revisão humana.</footer>
+</div>
+<div id="tip" role="tooltip"></div>
+<script>{HTML_JS}</script>
+</body>
+</html>
+"""
+
+
+# =========================================================================== #
+# GitHub Actions — workflow pronto
+# =========================================================================== #
+WORKFLOW_PATH = Path(".github") / "workflows" / "security-gate.yml"
+
+WORKFLOW_TEMPLATE = """\
+# Security Gate — roda a cada push/pull request no GitHub.
+# Criado por: python security_gate.py --init-ci
+#
+# O que faz:
+#   1. instala os scanners
+#   2. roda o security_gate.py
+#   3. publica o relatório (HTML/Markdown) e o SARIF
+#   4. falha o check se o gate REPROVAR
+#
+# Aba "Security" do GitHub: é grátis em repositório PÚBLICO. Em repositório
+# PRIVADO precisa do GitHub Code Security (pago) — sem ele, o envio do SARIF
+# só mostra um aviso e o resto funciona normal.
+
+name: Security Gate
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  security-events: write   # para enviar o SARIF à aba Security
+
+jobs:
+  security-gate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Baixar o código
+        uses: actions/checkout@v6
+
+      - name: Preparar Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      - name: Instalar scanners Python
+        run: pip install bandit pip-audit semgrep
+
+      - name: Instalar gitleaks e osv-scanner
+        # o Go já vem instalado na máquina do GitHub
+        run: |
+          go install github.com/zricethezav/gitleaks/v8@latest
+          go install github.com/google/osv-scanner/v2/cmd/osv-scanner@latest
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+
+      - name: Rodar o Security Gate
+        id: gate
+        continue-on-error: true   # deixa publicar os relatórios antes de falhar
+        run: >-
+          python security_gate.py .
+          --exclude
+          --sarif security_gate.sarif
+          --report-html relatorio_seguranca.html
+          --report-md relatorio_seguranca.md
+
+      - name: Resumo na página da execução
+        if: always()
+        run: |
+          if [ -f relatorio_seguranca.md ]; then
+            cat relatorio_seguranca.md >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Enviar SARIF para a aba Security
+        if: always() && hashFiles('security_gate.sarif') != ''
+        continue-on-error: true   # repositório privado sem Code Security não quebra
+        uses: github/codeql-action/upload-sarif@v4
+        with:
+          sarif_file: security_gate.sarif
+          category: security-gate
+
+      - name: Guardar relatórios
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: relatorio-security-gate
+          path: |
+            relatorio_seguranca.html
+            relatorio_seguranca.md
+            security_gate.sarif
+          if-no-files-found: ignore
+
+      - name: Resultado do gate
+        if: steps.gate.outcome == 'failure'
+        run: |
+          echo "::error::Security Gate REPROVOU — veja o resumo e o relatório desta execução."
+          exit 1
+"""
+
+
+def init_ci(target: str) -> int:
+    raiz = Path(target)
+    destino = raiz / WORKFLOW_PATH
+    criados = []
+    if destino.exists():
+        log(f"{C.YELLOW}Já existe:{C.END} {destino} (não sobrescrevi).")
+    else:
+        destino.parent.mkdir(parents=True, exist_ok=True)
+        destino.write_text(WORKFLOW_TEMPLATE, encoding="utf-8")
+        criados.append(str(destino))
+    # o workflow roda "python security_gate.py" na raiz do projeto
+    copia = raiz / "security_gate.py"
+    este = Path(__file__).resolve()
+    if not copia.exists():
+        shutil.copy2(este, copia)
+        criados.append(str(copia))
+    elif copia.resolve() != este:
+        log(f"{C.GRAY}security_gate.py já existe no projeto (mantive o que estava).{C.END}")
+    for c in criados:
+        log(f"{C.GREEN}Criado:{C.END} {c}")
+    if criados:
+        log("Faça commit desses arquivos e dê push: o GitHub passa a rodar o gate sozinho.")
+    return 0
+
+
+# =========================================================================== #
+# Arquivo de configuração (security_gate.toml)
+# =========================================================================== #
+CONFIG_TEMPLATE = """\
+# security_gate.toml — configuração do Security Gate deste projeto.
+# Fica na raiz do projeto e é lido automaticamente.
+# Opções passadas na linha de comando têm prioridade sobre este arquivo.
+
+[gate]
+# Severidades que REPROVAM: INFO, LOW, MEDIUM, HIGH, CRITICAL
+fail_on = ["HIGH", "CRITICAL"]
+
+# Quais scanners rodar (apague a linha para rodar todos os instalados)
+# Opções: custom, bandit, pip-audit, osv-scanner, gitleaks, semgrep
+# scanners = ["custom", "bandit", "osv-scanner", "gitleaks"]
+
+# Pastas ignoradas. true = lista padrão (venv, node_modules, .git, ...)
+exclude = true
+# exclude = ["venv", "dados_teste"]
+
+# Relatórios gerados a cada execução (deixe "" para não gerar)
+report_md = ""
+report_json = ""
+report_html = ""   # ex: "relatorio_seguranca.html"
+sarif = ""         # ex: "security_gate.sarif" (VS Code / GitHub Security)
+ai_prompt = ""
+
+# Mostrar só o resultado final
+quiet = false
+
+# Juntar o mesmo problema apontado por scanners diferentes (mesma linha)
+group = true
+
+# Tempo máximo de cada scanner, em segundos
+timeout = 300
+
+# Quantos scanners rodam ao mesmo tempo (1 = um por vez). Padrão: todos juntos.
+# jobs = 4
+
+# Modo estrito: se um scanner der erro ou estourar o tempo, REPROVA
+strict = false
+
+# Baseline: problemas antigos que não reprovam. Crie com --baseline-create.
+# Se o arquivo security_gate_baseline.json existir na raiz, ele é usado sozinho.
+# baseline = "security_gate_baseline.json"
+
+# Exceções (falsos alarmes já analisados). Formatos:
+#   "B101"              -> ignora a regra no projeto todo
+#   "SG001:app.py"      -> ignora só nesse arquivo
+#   "SG001:app.py:12"   -> ignora só nessa linha
+# Dica: para um caso só, prefira o comentário na linha:  # gate: ignore SG001 (motivo)
+ignore = []
+
+[custom]
+# Desligar regras próprias específicas (veja: python security_gate.py --list-rules)
+disable = []
+"""
+
+
+def load_config(target: str, explicit: str | None) -> tuple[dict, str]:
+    """Lê o security_gate.toml. Retorna (config, caminho) ou ({}, '')."""
+    caminho = Path(explicit) if explicit else Path(target) / CONFIG_NAME
+    if not caminho.exists():
+        if explicit:
+            print(f"{C.YELLOW}aviso:{C.END} arquivo de configuração não encontrado: {caminho}")
+        return {}, ""
+    try:
+        import tomllib  # Python 3.11+
+    except ModuleNotFoundError:
+        try:
+            import tomli as tomllib  # type: ignore
+        except ModuleNotFoundError:
+            print(f"{C.YELLOW}aviso:{C.END} seu Python não lê .toml (precisa 3.11+ "
+                  f"ou 'pip install tomli'). Ignorando {caminho.name}.")
+            return {}, ""
+    try:
+        with open(caminho, "rb") as fh:
+            return tomllib.load(fh), str(caminho)
+    except Exception as e:  # noqa: BLE001
+        print(f"{C.YELLOW}aviso:{C.END} erro lendo {caminho}: {e}. Ignorando.")
+        return {}, ""
+
+
+def init_config(target: str) -> int:
+    destino = Path(target) / CONFIG_NAME
+    if destino.exists():
+        print(f"{C.YELLOW}Já existe:{C.END} {destino} (não sobrescrevi).")
+        return 0
+    destino.write_text(CONFIG_TEMPLATE, encoding="utf-8")
+    print(f"{C.GREEN}Criado:{C.END} {destino}")
+    return 0
+
+
+def list_rules() -> int:
+    print(f"{C.BOLD}Regras próprias (scanner 'custom'):{C.END}\n")
+    for rid in sorted(RULE_INFO):
+        sev, msg = RULE_INFO[rid]
+        print(f"  {rid}  [{sev:<8}]  {msg}")
+    print("\nPara desligar uma: no security_gate.toml, [custom] disable = [\"SG006\"]")
+    print("Para ignorar um caso só: comentário na linha  # gate: ignore SG001 (motivo)")
+    return 0
+
+
+# =========================================================================== #
+# Auto-teste: valida a lógica sem precisar dos scanners externos
+# =========================================================================== #
+def self_test() -> int:
+    global _QUIET
+    quiet_antes = _QUIET
+    _QUIET = True  # esconde o progresso dos runs internos do teste
+    try:
+        return _self_test_body()
+    finally:
+        _QUIET = quiet_antes
+
+
+def _self_test_body() -> int:
+    print(f"{C.CYAN}== AUTO-TESTE v{__version__} (sem scanners externos) =={C.END}\n")
+
+    def ok(msg):
+        print(f"{C.GREEN}ok{C.END}  {msg}")
+
+    # --- política / dedupe / exceções -------------------------------------- #
+    leves = [Finding("bandit", "LOW", "uso de assert", "app.py", 10, "B101"),
+             Finding("semgrep", "MEDIUM", "cookie sem flag secure", "views.py", 42)]
+    assert apply_policy(leves, DEFAULT_FAIL_ON) is True
+    ok("1: achados leves com política HIGH/CRITICAL -> PASSOU")
+    graves = leves + [Finding("gitleaks", "CRITICAL", "API key no código",
+                              "app.py", 3, "generic-api-key")]
+    assert apply_policy(graves, DEFAULT_FAIL_ON) is False
+    ok("2: um CRITICAL -> REPROVOU")
+    assert apply_policy(leves, ["MEDIUM", "HIGH", "CRITICAL"]) is False
+    ok("3: política rígida barra MEDIUM -> REPROVOU")
+    assert len(dedupe(graves + [graves[-1]])) == len(graves)
+    ok("4: achados repetidos são removidos")
+    m, r = apply_ignore(graves, ["generic-api-key:app.py"])
+    assert r == 1 and apply_policy(m, DEFAULT_FAIL_ON) is True
+    m, r = apply_ignore(graves, ["generic-api-key:outro.py"])
+    assert r == 0
+    m, r = apply_ignore(graves, ["B101:app.py:10"])
+    assert r == 1
+    ok("5: lista de exceções (regra / regra:arquivo / regra:arquivo:linha)")
+
+    # --- regras próprias num projeto falso --------------------------------- #
+    with tempfile.TemporaryDirectory() as tmp:
+        t = Path(tmp)
+        (t / "app.py").write_text(
+            "import os\n"
+            "from flask import Flask, render_template_string\n"
+            "from flask_cors import CORS\n"
+            "app = Flask(__name__)\n"
+            "app.secret_key = 'minha-chave-secreta'\n"
+            "CORS(app)\n"
+            "supabase = create_client('https://abc.supabase.co', 'eyJhbGciOiJIUzI1NiJ9.eyJyb2xlIjoiYW5vbiJ9.x')\n"
+            "GEMINI = 'AIzaSyA1234567890abcdefghijklmnopqrstuv'\n"
+            "@app.route('/admin/painel')\n"
+            "def painel():\n"
+            "    cur.execute(f\"SELECT * FROM u WHERE id = {id}\")\n"
+            "    return render_template_string('<p>' + nome + '</p>')\n"
+            "@app.route('/admin/ok')\n"
+            "@login_required\n"
+            "def ok_admin():\n"
+            "    return 'ok'\n"
+            "# app.run(debug=True)  <- comentário não conta\n"
+            "if __name__ == '__main__':\n"
+            "    app.run(host='0.0.0.0', debug=True)\n",
+            encoding="utf-8")
+        payload = base64.urlsafe_b64encode(b'{"role":"service_role"}').decode().rstrip("=")
+        (t / "static").mkdir()
+        (t / "static" / "main.js").write_text(
+            f"const key = 'eyJhbGciOiJIUzI1NiJ9.{payload}.assinatura';\n", encoding="utf-8")
+        (t / "templates").mkdir()
+        (t / "templates" / "index.html").write_text("<div>{{ texto|safe }}</div>\n",
+                                                    encoding="utf-8")
+        (t / ".env").write_text("SECRET=1\n", encoding="utf-8")
+        (t / "venv").mkdir()
+        (t / "venv" / "lixo.py").write_text("app.run(debug=True)\n", encoding="utf-8")
+
+        achados = run_custom(ScanContext(root=str(t)))
+        regras = {f.rule for f in achados}
+        esperadas = {"SG001", "SG002", "SG003", "SG004", "SG005", "SG007",
+                     "SG010", "SG011", "SG013", "SG014", "SG015"}
+        faltando = esperadas - regras
+        assert not faltando, f"regras não dispararam: {faltando}"
+        ok(f"6: regras próprias detectaram {len(esperadas)} tipos de problema")
+
+        sg001 = [f for f in achados if f.rule == "SG001"]
+        assert len(sg001) == 1 and sg001[0].line == 19, sg001
+        ok("7: linha comentada ignorada e pasta venv ignorada")
+
+        sg015 = [f for f in achados if f.rule == "SG015"]
+        assert len(sg015) == 1 and sg015[0].line == 9
+        ok("8: rota /admin sem login detectada; rota com @login_required liberada")
+
+        assert "SG006" not in regras
+        ok("9: render_template_string grave não duplicado como aviso médio")
+
+        (t / ".gitignore").write_text("venv/\n.env\n", encoding="utf-8")
+        _CUSTOM_DISABLED.add("SG001")
+        try:
+            regras2 = {f.rule for f in run_custom(ScanContext(root=str(t)))}
+        finally:
+            _CUSTOM_DISABLED.discard("SG001")
+        assert "SG014" not in regras2 and "SG001" not in regras2
+        ok("10: .env no .gitignore libera SG014; disable desliga regra")
+
+        (t / CONFIG_NAME).write_text(CONFIG_TEMPLATE.replace(
+            'ignore = []', 'ignore = ["SG011"]'), encoding="utf-8")
+        cfg, caminho = load_config(str(t), None)
+        if caminho:
+            assert cfg["gate"]["exclude"] is True and cfg["gate"]["ignore"] == ["SG011"]
+            assert cfg["gate"]["timeout"] == 300 and cfg["gate"]["strict"] is False
+            ok("11: security_gate.toml lido corretamente")
+        else:
+            print(f"{C.YELLOW}--{C.END}  11: pulado (Python sem suporte a .toml)")
+
+    # --- osv-scanner (saída simulada) -------------------------------------- #
+    osv_fake = {"results": [
+        {"source": {"path": "projeto/package-lock.json", "type": "lockfile"},
+         "packages": [{"package": {"name": "lodash", "version": "4.17.15", "ecosystem": "npm"},
+                       "vulnerabilities": [{"id": "GHSA-35jh-r3h4-6jhm",
+                                            "summary": "Command Injection in lodash"}],
+                       "groups": [{"ids": ["GHSA-35jh-r3h4-6jhm", "CVE-2021-23337"],
+                                   "max_severity": "7.2"}]}]},
+        {"source": {"path": "projeto/requirements.txt", "type": "lockfile"},
+         "packages": [{"package": {"name": "flask", "version": "0.12", "ecosystem": "PyPI"},
+                       "vulnerabilities": [{"id": "PYSEC-2019-179",
+                                            "database_specific": {"severity": "MODERATE"}}]}]},
+        {"source": {"path": "projeto/node_modules/x/package-lock.json"},
+         "packages": [{"package": {"name": "y"}, "vulnerabilities": [{"id": "Z"}]}]},
+    ]}
+    osv = parse_osv_json(osv_fake, ["node_modules"])
+    assert len(osv) == 2, osv
+    assert osv[0].severity == "HIGH" and osv[0].rule == "GHSA-35jh-r3h4-6jhm"
+    assert osv[1].severity == "MEDIUM"
+    ok("12: saída do osv-scanner interpretada (CVSS e severidade GitHub)")
+
+    # --- saídas ------------------------------------------------------------ #
+    res = GateResult(findings=sorted(graves, key=_sort_key),
+                     ran=["custom", "bandit"], target="meu_projeto",
+                     fail_on=DEFAULT_FAIL_ON, timestamp="2026-01-01T00:00:00")
+    res.passed = apply_policy(res.findings, res.fail_on)
+    assert to_dict(res)["resultado"] == "REPROVOU"
+    assert "✘ REPROVOU" in to_markdown(res)
+    assert "PROBLEMAS BLOQUEANTES (1)" in to_ai_prompt(res)
+    ok("13: relatórios JSON / Markdown / prompt para IA")
+
+    # =================== NOVIDADES DA v4 =================================== #
+    with tempfile.TemporaryDirectory() as tmp:
+        t = Path(tmp)
+        (t / ".gitignore").write_text(".env\n", encoding="utf-8")
+        (t / "app.py").write_text(
+            "import os\n"
+            "app.secret_key = 'chave-antiga'\n"
+            "app.run(debug=True)\n", encoding="utf-8")
+        ctx = ScanContext(root=str(t))
+
+        # --- baseline -------------------------------------------------------- #
+        antes = run_gate(ctx, DEFAULT_FAIL_ON, ["custom"])
+        assert not antes.passed and len(antes.findings) == 2
+        cache = LineCache(str(t))
+        arq_base = t / BASELINE_NAME
+        save_baseline(str(arq_base), antes.findings, cache)
+        base = load_baseline(str(arq_base))
+
+        # mesma coisa, só que com linhas novas no topo (números de linha mudam)
+        (t / "app.py").write_text(
+            "# comentário novo\n"
+            "import sys\n"
+            "import os\n"
+            "app.secret_key = 'chave-antiga'\n"
+            "app.run(debug=True)\n", encoding="utf-8")
+        depois = run_gate(ctx, DEFAULT_FAIL_ON, ["custom"], baseline=base)
+        assert depois.passed and depois.baseline_count == 2 and not depois.findings
+        ok("14: baseline reconhece problemas antigos mesmo com a linha mudando de lugar")
+
+        (t / "novo.py").write_text("cur.execute(f\"SELECT {x}\")\n", encoding="utf-8")
+        com_novo = run_gate(ctx, DEFAULT_FAIL_ON, ["custom"], baseline=base)
+        assert not com_novo.passed and [f.rule for f in com_novo.findings] == ["SG004"]
+        ok("15: baseline deixa passar o antigo e REPROVA só o problema novo")
+
+        (t / "novo.py").unlink()
+        (t / "app.py").write_text("import os\napp.run(debug=True)\n", encoding="utf-8")
+        corrigido = run_gate(ctx, DEFAULT_FAIL_ON, ["custom"], baseline=base)
+        assert corrigido.passed and corrigido.baseline_resolved == 1
+        ok("16: baseline avisa quantos problemas antigos já foram corrigidos")
+
+        # --- # gate: ignore -------------------------------------------------- #
+        (t / "app.py").write_text(
+            "import os\n"
+            "app.secret_key = 'teste'  # gate: ignore SG002 (só no ambiente de teste)\n"
+            "# gate: ignore SG001 -- servidor local\n"
+            "app.run(debug=True)\n"
+            "cur.execute(f\"SELECT {x}\")  # gate: ignore SG002\n", encoding="utf-8")
+        r = run_gate(ctx, DEFAULT_FAIL_ON, ["custom"])
+        assert r.inline_ignored == 2, r.inline_ignored
+        assert [f.rule for f in r.findings] == ["SG004"]
+        ok("17: '# gate: ignore' na linha e na linha de cima; regra errada não ignora")
+
+    # --- modo --changed (git) ---------------------------------------------- #
+    if tool_available("git"):
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            g = ["git", "-c", "user.name=gate", "-c", "user.email=gate@teste",
+                 "-c", "core.autocrlf=false", "-C", str(t)]
+            _run(g + ["init", "-q"], 60)
+            (t / ".gitignore").write_text(".env\n", encoding="utf-8")
+            (t / "velho.py").write_text("app.run(debug=True)\n", encoding="utf-8")
+            _run(g + ["add", "-A"], 60)
+            _run(g + ["commit", "-q", "-m", "inicial"], 60)
+            (t / "novo.py").write_text("app.secret_key = 'abcd1234'\n", encoding="utf-8")
+            (t / "pasta com espaço").mkdir()
+            (t / "pasta com espaço" / "ação.py").write_text(
+                "cur.execute(f\"SELECT {x}\")\n", encoding="utf-8")
+            alterados = git_changed_files(str(t), "HEAD", [])
+            assert alterados == ["novo.py", "pasta com espaço/ação.py"], alterados
+            ctx = ScanContext(root=str(t), changed=alterados)
+            r = run_gate(ctx, DEFAULT_FAIL_ON, ["custom"])
+            assert {f.rule for f in r.findings} == {"SG002", "SG004"}, r.findings
+            ok("18: --changed analisa só arquivos novos/alterados (inclui acento e espaço)")
+    else:
+        print(f"{C.YELLOW}--{C.END}  18: pulado (git não instalado)")
+
+    # --- paralelo + tempo limite + modo estrito ----------------------------- #
+    def _lento(ctx):
+        _run([sys.executable, "-c", "import time; time.sleep(10)"], ctx.timeout)
+        return []
+
+    def _rapido(ctx):
+        return [Finding("rapido", "LOW", "aviso qualquer", "", 0, "X1")]
+
+    def _pula(ctx):
+        raise ScannerSkip("nada pra fazer")
+
+    originais = dict(SCANNERS)
+    try:
+        SCANNERS["_lento"] = (None, _lento)
+        SCANNERS["_rapido"] = (None, _rapido)
+        SCANNERS["_pula"] = (None, _pula)
+        with tempfile.TemporaryDirectory() as tmp:
+            ctx = ScanContext(root=tmp, timeout=1)
+            t0 = time.perf_counter()
+            r = run_gate(ctx, DEFAULT_FAIL_ON, ["_lento", "_rapido", "_pula"])
+            dur = time.perf_counter() - t0
+            assert dur < 8, dur
+            assert r.ran == ["_rapido"] and any("_lento" in x for x in r.failed)
+            assert any("_pula" in x for x in r.skipped)
+            assert r.passed is True
+            ok(f"19: scanners em paralelo; o travado foi cortado no tempo limite ({dur:.1f}s)")
+            r2 = run_gate(ctx, DEFAULT_FAIL_ON, ["_lento", "_rapido"], strict=True)
+            assert r2.passed is False and r2.strict_failed
+            assert "não conseguiram rodar" in to_ai_prompt(r2)
+            ok("20: modo estrito reprova quando um scanner falha")
+    finally:
+        SCANNERS.clear()
+        SCANNERS.update(originais)
+
+    # =================== NOVIDADES DA v5 =================================== #
+    with tempfile.TemporaryDirectory() as tmp:
+        t = Path(tmp)
+        (t / "pasta com espaço").mkdir()
+        (t / "pasta com espaço" / "ação.py").write_text("x = 1\ny = 2\n", encoding="utf-8")
+        achados = [
+            Finding("custom", "CRITICAL", "Chave de API no código", "pasta com espaço/ação.py",
+                    2, "SG011", "Revogue a chave."),
+            Finding("custom", "MEDIUM", "Chave de API no código", "pasta com espaço/ação.py",
+                    1, "SG011"),
+            Finding("pip-audit", "HIGH", "flask 0.12: PYSEC-1 — dependência vulnerável",
+                    "(ambiente)", 0, "PYSEC-1"),
+            Finding("bandit", "LOW", '<script>alert("xss")</script> "onmouseover=alert(1)',
+                    "app.py", 0, "B999"),
+        ]
+        res = GateResult(findings=sorted(achados, key=_sort_key), ran=["custom", "pip-audit", "bandit"],
+                         target=str(t), fail_on=DEFAULT_FAIL_ON,
+                         timestamp="2026-01-01T00:00:00", total_seconds=1.25)
+        res.passed = apply_policy(res.findings, res.fail_on)
+
+        # --- SARIF -------------------------------------------------------------- #
+        sarif = json.loads(json.dumps(to_sarif(res)))
+        assert sarif["version"] == "2.1.0" and len(sarif["runs"]) == 3
+        for run in sarif["runs"]:
+            regras = run["tool"]["driver"]["rules"]
+            for r_ in run["results"]:
+                assert regras[r_["ruleIndex"]]["id"] == r_["ruleId"]
+                assert r_["level"] in ("error", "warning", "note")
+        custom = next(r for r in sarif["runs"] if r["tool"]["driver"]["name"] == "security-gate/custom")
+        assert len(custom["tool"]["driver"]["rules"]) == 1                       # regra única
+        assert custom["tool"]["driver"]["rules"][0]["properties"]["security-severity"] == "9.5"
+        loc = custom["results"][0]["locations"][0]["physicalLocation"]
+        assert loc["artifactLocation"]["uri"] == "pasta%20com%20espa%C3%A7o/a%C3%A7%C3%A3o.py"
+        assert loc["region"]["startLine"] in (1, 2)
+        pip = next(r for r in sarif["runs"] if "pip-audit" in r["tool"]["driver"]["name"])
+        assert "locations" not in pip["results"][0]                               # (ambiente)
+        bandit_run = next(r for r in sarif["runs"] if "bandit" in r["tool"]["driver"]["name"])
+        assert "region" not in bandit_run["results"][0]["locations"][0]["physicalLocation"]
+        vazio = to_sarif(GateResult(target=str(t)))
+        assert len(vazio["runs"]) == 1 and vazio["runs"][0]["results"] == []
+        ok("21: SARIF 2.1.0 válido (uma execução por ferramenta, caminhos com acento/espaço)")
+
+        # --- HTML --------------------------------------------------------------- #
+        pagina = to_html(res)
+        assert "<script>alert" not in pagina and "&lt;script&gt;alert" in pagina
+        assert 'onmouseover=alert(1)"' not in pagina
+        assert pagina.count('class="brow"') == 5 and pagina.count('class="f"') == 4
+        assert "REPROVOU" in pagina and "Crítico (1)" in pagina
+        assert "http" not in pagina.split("<style>")[1].split("</style>")[0]   # sem nada externo
+        limpo = GateResult(target=str(t), ran=["custom"], fail_on=DEFAULT_FAIL_ON)
+        assert "PASSOU" in to_html(limpo) and "Nenhum achado" in to_html(limpo)
+        ok("22: relatório HTML gerado; texto malicioso dos achados não vira código")
+
+        # --- GitHub Actions ----------------------------------------------------- #
+        proj = t / "proj"
+        proj.mkdir()
+        init_ci(str(proj))
+        wf = proj / WORKFLOW_PATH
+        assert wf.exists() and (proj / "security_gate.py").exists()
+        try:
+            import yaml  # type: ignore
+            dados = yaml.safe_load(wf.read_text(encoding="utf-8"))
+            passos = dados["jobs"]["security-gate"]["steps"]
+            assert any("upload-sarif@v4" in str(p.get("uses", "")) for p in passos)
+            validado = "YAML válido"
+        except ModuleNotFoundError:
+            validado = "YAML não validado (sem PyYAML)"
+        wf.write_text("# meu workflow\n", encoding="utf-8")
+        init_ci(str(proj))
+        assert wf.read_text(encoding="utf-8") == "# meu workflow\n"
+        ok(f"23: workflow do GitHub Actions criado; não sobrescreve o existente ({validado})")
+
+    print(f"\n{C.GREEN}Todos os testes passaram.{C.END}")
+    return 0
+
+
+# =========================================================================== #
+# CLI
+# =========================================================================== #
+def _cfg_get(cfg: dict, key: str, default=None):
+    return (cfg.get("gate") or {}).get(key, default)
+
+
+def main() -> int:
+    global _QUIET
+    parser = argparse.ArgumentParser(
+        description=f"Security Gate v{__version__} — roda scanners de segurança e decide PASSOU/REPROVOU."
+    )
+    parser.add_argument("path", nargs="?", default=".",
+                        help="pasta do projeto a escanear (padrão: pasta atual)")
+    parser.add_argument("--fail-on", nargs="+", default=None, metavar="SEV",
+                        help="severidades que REPROVAM (padrão: HIGH CRITICAL)")
+    parser.add_argument("--only", nargs="+", default=None, metavar="SCANNER",
+                        help="rodar só esses scanners (ex: --only custom bandit)")
+    parser.add_argument("--exclude", nargs="*", default=None, metavar="PASTA",
+                        help="pastas a ignorar. Sozinho (sem nomes) usa a lista padrão: "
+                             + ", ".join(DEFAULT_EXCLUDES))
+    parser.add_argument("--ignore", nargs="+", default=None, metavar="REGRA",
+                        help="exceções: REGRA, REGRA:arquivo ou REGRA:arquivo:linha")
+    parser.add_argument("--changed", nargs="?", const="HEAD", default=None, metavar="REF",
+                        help="analisa só arquivos alterados no git (padrão: desde o último "
+                             "commit; ex: --changed main)")
+    parser.add_argument("--baseline", metavar="ARQUIVO",
+                        help=f"usa esse baseline (padrão: <projeto>/{BASELINE_NAME} se existir)")
+    parser.add_argument("--baseline-create", nargs="?", const="", default=None, metavar="ARQUIVO",
+                        help="registra os problemas atuais como 'já existentes'")
+    parser.add_argument("--no-baseline", action="store_true", help="ignora o baseline")
+    parser.add_argument("--timeout", type=int, default=None, metavar="SEG",
+                        help=f"tempo máximo por scanner (padrão: {DEFAULT_TIMEOUT}s)")
+    parser.add_argument("--jobs", type=int, default=None, metavar="N",
+                        help="quantos scanners ao mesmo tempo (1 = um por vez)")
+    parser.add_argument("--strict", action="store_true",
+                        help="reprova se algum scanner der erro ou estourar o tempo")
+    parser.add_argument("--report-json", metavar="ARQUIVO", help="salva relatório em JSON")
+    parser.add_argument("--report-md", metavar="ARQUIVO", help="salva relatório em Markdown")
+    parser.add_argument("--report-html", metavar="ARQUIVO",
+                        help="salva relatório em HTML (gráfico, filtros e busca)")
+    parser.add_argument("--sarif", metavar="ARQUIVO",
+                        help="salva no formato SARIF (VS Code / aba Security do GitHub)")
+    parser.add_argument("--init-ci", action="store_true",
+                        help="cria o workflow do GitHub Actions (.github/workflows/security-gate.yml)")
+    parser.add_argument("--ai-prompt", nargs="?", const="-", default=None, metavar="ARQUIVO",
+                        help="gera texto pronto pra IA corrigir (sem arquivo = mostra na tela)")
+    parser.add_argument("--quiet", action="store_true", help="mostra só o resultado final")
+    parser.add_argument("--no-group", action="store_true",
+                        help="não junta o mesmo problema apontado por scanners diferentes")
+    parser.add_argument("--config", metavar="ARQUIVO",
+                        help=f"arquivo de configuração (padrão: <projeto>/{CONFIG_NAME})")
+    parser.add_argument("--no-config", action="store_true",
+                        help=f"não ler o {CONFIG_NAME}")
+    parser.add_argument("--init-config", action="store_true",
+                        help=f"cria um {CONFIG_NAME} de exemplo na pasta do projeto")
+    parser.add_argument("--list-rules", action="store_true",
+                        help="lista as regras próprias (scanner custom)")
+    parser.add_argument("--self-test", action="store_true",
+                        help="testa a lógica do gate sem precisar dos scanners")
+    parser.add_argument("--version", action="version", version=f"security_gate {__version__}")
+    args = parser.parse_args()
+
+    if args.self_test:
+        return self_test()
+    if args.list_rules:
+        return list_rules()
+
+    alvo = Path(args.path)
+    if not alvo.exists():
+        print(f"{C.RED}erro:{C.END} caminho não existe: {alvo}")
+        return 2
+
+    if args.init_config:
+        return init_config(str(alvo))
+    if args.init_ci:
+        return init_ci(str(alvo))
+
+    # --- configuração: linha de comando > security_gate.toml > padrão ------ #
+    cfg, cfg_path = ({}, "") if args.no_config else load_config(str(alvo), args.config)
+
+    fail_on = args.fail_on or _cfg_get(cfg, "fail_on") or DEFAULT_FAIL_ON
+    for s in fail_on:
+        if str(s).upper() not in SEVERITY_ORDER:
+            print(f"{C.RED}erro:{C.END} severidade inválida '{s}'. Use: {', '.join(SEVERITY_ORDER)}")
+            return 2
+    fail_on = [str(s).upper() for s in fail_on]
+
+    only = args.only or _cfg_get(cfg, "scanners") or None
+
+    if args.exclude is not None:
+        excludes = args.exclude if args.exclude else list(DEFAULT_EXCLUDES)
+    else:
+        ex_cfg = _cfg_get(cfg, "exclude", [])
+        if ex_cfg is True:
+            excludes = list(DEFAULT_EXCLUDES)
+        elif isinstance(ex_cfg, list):
+            excludes = [str(x) for x in ex_cfg]
+        else:
+            excludes = []
+
+    ignore = list(_cfg_get(cfg, "ignore", []) or []) + list(args.ignore or [])
+
+    report_json = args.report_json or _cfg_get(cfg, "report_json") or None
+    report_md = args.report_md or _cfg_get(cfg, "report_md") or None
+    report_html = args.report_html or _cfg_get(cfg, "report_html") or None
+    sarif_out = args.sarif or _cfg_get(cfg, "sarif") or None
+    ai_prompt = args.ai_prompt if args.ai_prompt is not None else (_cfg_get(cfg, "ai_prompt") or None)
+
+    # "is not None" (e não "or"): assim um 0 digitado chega na validação e vira erro,
+    # em vez de ser trocado em silêncio pelo valor padrão.
+    timeout = args.timeout if args.timeout is not None else _cfg_get(cfg, "timeout", DEFAULT_TIMEOUT)
+    jobs = args.jobs if args.jobs is not None else _cfg_get(cfg, "jobs")
+    strict = args.strict or bool(_cfg_get(cfg, "strict", False))
+    try:
+        timeout = int(timeout)
+        jobs = int(jobs) if jobs is not None else None
+    except (TypeError, ValueError):
+        print(f"{C.RED}erro:{C.END} timeout/jobs precisam ser números.")
+        return 2
+    if timeout <= 0 or (jobs is not None and jobs <= 0):
+        print(f"{C.RED}erro:{C.END} timeout e jobs precisam ser maiores que zero.")
+        return 2
+
+    _QUIET = args.quiet or bool(_cfg_get(cfg, "quiet", False))
+
+    _CUSTOM_DISABLED.clear()
+    _CUSTOM_DISABLED.update(str(x) for x in ((cfg.get("custom") or {}).get("disable", []) or []))
+
+    if cfg_path:
+        log(f"{C.GRAY}[gate] usando configuração: {cfg_path}{C.END}")
+
+    ctx = ScanContext(root=str(alvo), excludes=excludes, timeout=timeout)
+
+    # --- modo --changed ------------------------------------------------------ #
+    if args.changed is not None:
+        if args.baseline_create is not None:
+            print(f"{C.RED}erro:{C.END} --baseline-create precisa analisar o projeto todo "
+                  f"(não use junto com --changed).")
+            return 2
+        try:
+            ctx.changed = git_changed_files(str(alvo), args.changed, excludes)
+        except GateError as e:
+            print(f"{C.RED}erro:{C.END} {e}")
+            return 2
+        if not ctx.changed:
+            print(f"Nenhum arquivo mudou desde '{args.changed}'. "
+                  f"RESULTADO: {C.GREEN}{C.BOLD}✔ PASSOU{C.END} (nada para analisar).")
+            return 0
+        log(f"{C.GRAY}[gate] modo --changed: {len(ctx.changed)} arquivo(s) "
+            f"alterado(s) desde '{args.changed}'{C.END}")
+
+    # --- criar baseline ------------------------------------------------------ #
+    if args.baseline_create is not None:
+        destino = (args.baseline_create or _cfg_get(cfg, "baseline")
+                   or str(alvo / BASELINE_NAME))
+        # sem agrupar: o baseline guarda um item por scanner
+        result = run_gate(ctx, fail_on, only, ignore, None, strict, jobs, group=False)
+        save_baseline(destino, result.findings, LineCache(str(alvo)))
+        print(f"\n{C.GREEN}Baseline criado:{C.END} {destino}")
+        print(f"  {len(result.findings)} problema(s) registrado(s) como 'já existentes'. "
+              f"A partir de agora, só problemas NOVOS reprovam.")
+        if result.skipped:
+            print(f"{C.GRAY}  Atenção: scanners pulados não entraram no baseline: "
+                  f"{', '.join(result.skipped)}{C.END}")
+        return 0
+
+    # --- carregar baseline --------------------------------------------------- #
+    baseline = None
+    baseline_path = ""
+    if not args.no_baseline:
+        explicito = args.baseline or _cfg_get(cfg, "baseline")
+        candidato = Path(explicito) if explicito else alvo / BASELINE_NAME
+        if not candidato.is_absolute() and explicito and not candidato.exists():
+            candidato = alvo / explicito
+        if candidato.exists():
+            try:
+                baseline = load_baseline(str(candidato))
+                baseline_path = str(candidato)
+                log(f"{C.GRAY}[gate] usando baseline: {candidato} "
+                    f"({sum(baseline.values())} problema(s) antigo(s)){C.END}")
+            except Exception as e:  # noqa: BLE001
+                print(f"{C.YELLOW}aviso:{C.END} baseline inválido ({e}); ignorando.")
+        elif explicito:
+            print(f"{C.YELLOW}aviso:{C.END} baseline não encontrado: {candidato}")
+
+    agrupar = not args.no_group and bool(_cfg_get(cfg, "group", True))
+    result = run_gate(ctx, fail_on, only, ignore, baseline, strict, jobs, group=agrupar)
+    result.baseline_file = baseline_path
+    if ctx.changed is not None:
+        result.changed_info = (f"só arquivos alterados desde '{args.changed}' "
+                               f"({len(ctx.changed)} arquivo(s))")
+    print_report(result, fail_on)
+
+    rerun = f'python security_gate.py "{alvo}"' + (f" --changed {args.changed}"
+                                                    if args.changed is not None else "")
+    if report_json:
+        save_text(report_json, json.dumps(to_dict(result), ensure_ascii=False, indent=2))
+    if report_md:
+        save_text(report_md, to_markdown(result))
+    if report_html:
+        save_text(report_html, to_html(result))
+    if sarif_out:
+        save_text(sarif_out, json.dumps(to_sarif(result), ensure_ascii=False, indent=2))
+    if ai_prompt:
+        prompt = to_ai_prompt(result, rerun)
+        if ai_prompt == "-":
+            print(f"\n{C.CYAN}--- texto para a IA corrigir ---{C.END}")
+            print(prompt)
+        else:
+            save_text(ai_prompt, prompt)
+
+    if not result.ran and not result.failed:
+        print(f"\n{C.YELLOW}Nenhum scanner rodou.{C.END} Instale pelo menos um "
+              f"(ex: pip install bandit) ou verifique a opção --only.")
+        return 3
+
+    return 0 if result.passed else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

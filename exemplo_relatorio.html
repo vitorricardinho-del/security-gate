@@ -1,0 +1,125 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Security Gate — REPROVOU — vis</title>
+<style>
+:root{color-scheme:light;--page:#f9f9f9;--surface:#fff;--ink:#191919;--ink2:#666;
+--grid:#e7e7e7;--axis:#c2c2c2;--ring:rgba(11,11,11,.10);
+--crit:#dc3c3d;--high:#f18a59;--med:#fbb315;--low:#8f8f8f;--info:#c2c2c2;--good:#0aac23;
+--good-ink:#006c10;--chip:#f1f1f1}
+@media (prefers-color-scheme:dark){:root{color-scheme:dark;--page:#0b0b0b;--surface:#191919;
+--ink:#efefef;--ink2:#9c9c9c;--grid:#303030;--axis:#474747;--ring:rgba(255,255,255,.10);
+--low:#8a8a8a;--info:#5a5a5a;--good-ink:#53c556;--chip:#242424}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--page);color:var(--ink);
+font:14px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif}
+.wrap{max-width:1100px;margin:0 auto;padding:28px 20px 48px}
+h1{font-size:22px;margin:0 0 4px}
+h2{font-size:15px;margin:0 0 12px}
+.sub{color:var(--ink2);font-size:13px}
+.card{background:var(--surface);border:1px solid var(--ring);border-radius:12px;padding:18px;margin-top:16px}
+.verdict{display:flex;align-items:center;gap:14px;font-size:18px;font-weight:600}
+.verdict .ico{width:40px;height:40px;border-radius:50%;display:grid;place-items:center;
+color:#fff;font-size:22px;flex:none}
+.verdict.pass .ico{background:var(--good)} .verdict.fail .ico{background:var(--crit)}
+.verdict small{display:block;font-weight:400;font-size:13px;color:var(--ink2)}
+.tiles{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:12px;margin-top:16px}
+.tile{background:var(--surface);border:1px solid var(--ring);border-radius:12px;padding:14px 16px}
+.tile .v{font-size:28px;font-weight:600;line-height:1.2}
+.tile .k{color:var(--ink2);font-size:12px}
+.grid2{display:grid;grid-template-columns:1.2fr 1fr;gap:16px}
+@media (max-width:760px){.grid2{grid-template-columns:1fr}}
+.meta{margin:0;padding:0;list-style:none;font-size:13px}
+.meta li{padding:6px 0;border-bottom:1px solid var(--grid);display:flex;gap:8px}
+.meta li:last-child{border-bottom:0}
+.meta b{min-width:150px;color:var(--ink2);font-weight:500}
+.bars{display:flex;flex-direction:column;gap:2px}
+.brow{display:grid;grid-template-columns:84px 1fr 34px;align-items:center;gap:10px;
+padding:3px 6px;border-radius:6px}
+.brow:hover{background:var(--chip)}
+.brow .lbl{color:var(--ink2);font-size:13px;text-align:right;white-space:nowrap}
+.brow .track{border-left:1px solid var(--axis);height:26px;display:flex;align-items:center}
+.brow .bar{height:16px;border-radius:0 4px 4px 0}
+.brow .val{font-weight:600;font-variant-numeric:tabular-nums}
+#tip{position:fixed;pointer-events:none;background:var(--surface);color:var(--ink);
+border:1px solid var(--ring);border-radius:8px;padding:6px 10px;font-size:12px;
+box-shadow:0 4px 14px rgba(0,0,0,.12);display:none;z-index:9}
+.filters{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-bottom:12px}
+.chipbtn{border:1px solid var(--ring);background:var(--chip);color:var(--ink);border-radius:999px;
+padding:4px 12px;font:inherit;font-size:13px;cursor:pointer;display:inline-flex;gap:6px;align-items:center}
+.chipbtn[aria-pressed=false]{opacity:.45}
+.dot{width:10px;height:10px;border-radius:50%;display:inline-block;flex:none}
+select,input[type=search]{font:inherit;font-size:13px;padding:5px 10px;border-radius:8px;
+border:1px solid var(--ring);background:var(--surface);color:var(--ink)}
+input[type=search]{flex:1;min-width:180px}
+.f{border-top:1px solid var(--grid);padding:12px 0;display:grid;grid-template-columns:110px 1fr;gap:12px}
+.f:first-of-type{border-top:0}
+.sev{display:inline-flex;align-items:center;gap:6px;font-weight:600;font-size:13px}
+.f .msg{font-weight:500}
+.f .loc{font-family:ui-monospace,Consolas,monospace;font-size:12px;color:var(--ink2);word-break:break-all}
+.f .fix{font-size:13px;color:var(--ink2);margin-top:4px}
+.tag{font-size:11px;padding:1px 8px;border-radius:999px;background:var(--chip);color:var(--ink2);margin-left:6px}
+.empty{color:var(--ink2);padding:20px 0;text-align:center}
+.warn{color:var(--ink);background:var(--chip);border-radius:8px;padding:8px 12px;font-size:13px;margin-top:8px}
+footer{color:var(--ink2);font-size:12px;margin-top:24px;text-align:center}
+@media print{.filters{display:none}.card,.tile{break-inside:avoid}}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>Relatório do Security Gate</h1>
+  <div class="sub">/tmp/vis · 05/12/2026 13:37 · security_gate v5.0</div>
+
+  <div class="card">
+    <div class="verdict fail"><span class="ico" aria-hidden="true">✘</span>
+      <div>REPROVOU<small>6 problema(s) bloqueante(s). Corrija antes de seguir.</small></div></div>
+    
+  </div>
+
+  <div class="tiles"><div class="tile"><div class="v">12</div><div class="k">Achados</div></div><div class="tile"><div class="v">6</div><div class="k">Bloqueantes</div></div><div class="tile"><div class="v">2</div><div class="k">Scanners executados</div></div><div class="tile"><div class="v">0.0s</div><div class="k">Tempo total</div></div></div>
+
+  <div class="grid2">
+    <div class="card"><h2>Achados por gravidade</h2><div class="bars" role="img" aria-label="Achados por gravidade: Crítico 1, Alto 5, Médio 5, Baixo 1, Info 0"><div class="brow" data-tip="Crítico: 1 achado(s) — 8% do total" aria-hidden="true"><span class="lbl">⛔ Crítico</span><div class="track"><div class="bar" style="width:20.0%;background:var(--crit)"></div></div><span class="val">1</span></div><div class="brow" data-tip="Alto: 5 achado(s) — 42% do total" aria-hidden="true"><span class="lbl">▲ Alto</span><div class="track"><div class="bar" style="width:100.0%;background:var(--high)"></div></div><span class="val">5</span></div><div class="brow" data-tip="Médio: 5 achado(s) — 42% do total" aria-hidden="true"><span class="lbl">◆ Médio</span><div class="track"><div class="bar" style="width:100.0%;background:var(--med)"></div></div><span class="val">5</span></div><div class="brow" data-tip="Baixo: 1 achado(s) — 8% do total" aria-hidden="true"><span class="lbl">● Baixo</span><div class="track"><div class="bar" style="width:20.0%;background:var(--low)"></div></div><span class="val">1</span></div><div class="brow" data-tip="Info: 0 achado(s) — 0% do total" aria-hidden="true"><span class="lbl">○ Info</span><div class="track"></div><span class="val">0</span></div></div></div>
+    <div class="card"><h2>Detalhes da execução</h2><ul class="meta"><li><b>Projeto</b><span>/tmp/vis</span></li><li><b>Data</b><span>05/12/2026 13:37</span></li><li><b>Modo</b><span>projeto completo</span></li><li><b>Política</b><span>reprova se houver HIGH, CRITICAL</span></li><li><b>Scanners executados</b><span>custom, bandit</span></li></ul></div>
+  </div>
+
+  <div class="card"><h2>Achados</h2><div class="filters"><button class="chipbtn" type="button" aria-pressed="true" data-sev="CRITICAL"><span class="dot" style="background:var(--crit)"></span>Crítico (1)</button><button class="chipbtn" type="button" aria-pressed="true" data-sev="HIGH"><span class="dot" style="background:var(--high)"></span>Alto (5)</button><button class="chipbtn" type="button" aria-pressed="true" data-sev="MEDIUM"><span class="dot" style="background:var(--med)"></span>Médio (5)</button><button class="chipbtn" type="button" aria-pressed="true" data-sev="LOW"><span class="dot" style="background:var(--low)"></span>Baixo (1)</button><select id="ftool" aria-label="Filtrar por scanner"><option value="">Todos os scanners</option><option value="bandit">bandit</option><option value="custom">custom</option></select><input id="fbusca" type="search" placeholder="Buscar arquivo, regra, texto…" aria-label="Buscar"></div><div class="sub" style="margin-bottom:6px">Mostrando <b id="fcount">12</b> de 12</div><div class="f" data-sev="CRITICAL" data-tool="custom" data-busca="chave de api (openai/gemini/anthropic/stripe) escrita no código app.py sg011 custom revogue essa chave no painel do serviço, gere outra e guarde só no .env."><div><span class="sev"><span class="dot" style="background:var(--crit)"></span>Crítico</span><div class="sub">custom</div></div><div><div class="msg">Chave de API (OpenAI/Gemini/Anthropic/Stripe) escrita no código<span class="tag">SG011</span><span class="tag">bloqueia</span></div><div class="loc">app.py:7</div><div class="fix">↳ Revogue essa chave no painel do serviço, gere outra e guarde só no .env.</div></div></div><div class="f" data-sev="HIGH" data-tool="custom" data-busca=".env existe mas não está no .gitignore (senhas podem ir pro github) (falta .gitignore) sg014 custom adicione a linha .env no arquivo .gitignore."><div><span class="sev"><span class="dot" style="background:var(--high)"></span>Alto</span><div class="sub">custom</div></div><div><div class="msg">.env existe mas não está no .gitignore (senhas podem ir pro GitHub)<span class="tag">SG014</span><span class="tag">bloqueia</span></div><div class="loc">(falta .gitignore)</div><div class="fix">↳ Adicione a linha .env no arquivo .gitignore.</div></div></div><div class="f" data-sev="HIGH" data-tool="custom" data-busca="secret_key fixa no código (permite forjar sessões/cookies) app.py sg002 custom leia de variável de ambiente: app.secret_key = os.environ[&#x27;secret_key&#x27;]."><div><span class="sev"><span class="dot" style="background:var(--high)"></span>Alto</span><div class="sub">custom</div></div><div><div class="msg">SECRET_KEY fixa no código (permite forjar sessões/cookies)<span class="tag">SG002</span><span class="tag">bloqueia</span></div><div class="loc">app.py:5</div><div class="fix">↳ Leia de variável de ambiente: app.secret_key = os.environ[&#x27;SECRET_KEY&#x27;].</div></div></div><div class="f" data-sev="HIGH" data-tool="custom" data-busca="sql montado com f-string/concatenação (risco de sql injection) app.py sg004 custom use parâmetros: cursor.execute(&#x27;... where id = ?&#x27;, (valor,))."><div><span class="sev"><span class="dot" style="background:var(--high)"></span>Alto</span><div class="sub">custom</div></div><div><div class="msg">SQL montado com f-string/concatenação (risco de SQL injection)<span class="tag">SG004</span><span class="tag">bloqueia</span></div><div class="loc">app.py:10</div><div class="fix">↳ Use parâmetros: cursor.execute(&#x27;... WHERE id = ?&#x27;, (valor,)).</div></div></div><div class="f" data-sev="HIGH" data-tool="custom" data-busca="render_template_string com texto montado (risco de ssti: execução de código) app.py sg005 custom use render_template() com arquivo .html e passe dados como variáveis."><div><span class="sev"><span class="dot" style="background:var(--high)"></span>Alto</span><div class="sub">custom</div></div><div><div class="msg">render_template_string com texto montado (risco de SSTI: execução de código)<span class="tag">SG005</span><span class="tag">bloqueia</span></div><div class="loc">app.py:12</div><div class="fix">↳ Use render_template() com arquivo .html e passe dados como variáveis.</div></div></div><div class="f" data-sev="HIGH" data-tool="custom" data-busca="flask com debug=true (expõe console que executa código no servidor) app.py sg001 custom use debug=os.getenv(&#x27;flask_debug&#x27;) == &#x27;1&#x27; e nunca ligue debug em produção."><div><span class="sev"><span class="dot" style="background:var(--high)"></span>Alto</span><div class="sub">custom</div></div><div><div class="msg">Flask com debug=True (expõe console que executa código no servidor)<span class="tag">SG001</span><span class="tag">bloqueia</span></div><div class="loc">app.py:14</div><div class="fix">↳ Use debug=os.getenv(&#x27;FLASK_DEBUG&#x27;) == &#x27;1&#x27; e nunca ligue debug em produção.</div></div></div><div class="f" data-sev="MEDIUM" data-tool="bandit" data-busca="requests call without timeout vis/app.py b113 bandit "><div><span class="sev"><span class="dot" style="background:var(--med)"></span>Médio</span><div class="sub">bandit</div></div><div><div class="msg">Requests call without timeout<span class="tag">B113</span></div><div class="loc">vis/app.py:11</div></div></div><div class="f" data-sev="MEDIUM" data-tool="custom" data-busca="cors aberto para qualquer site app.py sg007 custom restrinja: cors(app, origins=[&#x27;https://seu-dominio.com&#x27;])."><div><span class="sev"><span class="dot" style="background:var(--med)"></span>Médio</span><div class="sub">custom</div></div><div><div class="msg">CORS aberto para qualquer site<span class="tag">SG007</span></div><div class="loc">app.py:6</div><div class="fix">↳ Restrinja: CORS(app, origins=[&#x27;https://seu-dominio.com&#x27;]).</div></div></div><div class="f" data-sev="MEDIUM" data-tool="custom" data-busca="rota de admin sem decorator de login aparente app.py sg015 custom proteja com @login_required (ou seu decorator de admin) logo abaixo do @app.route."><div><span class="sev"><span class="dot" style="background:var(--med)"></span>Médio</span><div class="sub">custom</div></div><div><div class="msg">Rota de admin sem decorator de login aparente<span class="tag">SG015</span></div><div class="loc">app.py:8</div><div class="fix">↳ Proteja com @login_required (ou seu decorator de admin) logo abaixo do @app.route.</div></div></div><div class="f" data-sev="MEDIUM" data-tool="custom" data-busca="verificação de certificado ssl desligada (verify=false) app.py sg009 custom remova verify=false; se for certificado próprio, aponte verify=&#x27;caminho/ca.pem&#x27;."><div><span class="sev"><span class="dot" style="background:var(--med)"></span>Médio</span><div class="sub">custom</div></div><div><div class="msg">Verificação de certificado SSL desligada (verify=False)<span class="tag">SG009</span></div><div class="loc">app.py:11</div><div class="fix">↳ Remova verify=False; se for certificado próprio, aponte verify=&#x27;caminho/ca.pem&#x27;.</div></div></div><div class="f" data-sev="MEDIUM" data-tool="custom" data-busca="filtro |safe no template (desliga a proteção contra xss) templates/index.html sg010 custom só use |safe em conteúdo que você mesmo gerou, nunca em texto do usuário."><div><span class="sev"><span class="dot" style="background:var(--med)"></span>Médio</span><div class="sub">custom</div></div><div><div class="msg">Filtro |safe no template (desliga a proteção contra XSS)<span class="tag">SG010</span></div><div class="loc">templates/index.html:1</div><div class="fix">↳ Só use |safe em conteúdo que você mesmo gerou, nunca em texto do usuário.</div></div></div><div class="f" data-sev="LOW" data-tool="bandit" data-busca="consider possible security implications associated with the subprocess module. vis/app.py b404 bandit "><div><span class="sev"><span class="dot" style="background:var(--low)"></span>Baixo</span><div class="sub">bandit</div></div><div><div class="msg">Consider possible security implications associated with the subprocess module.<span class="tag">B404</span></div><div class="loc">vis/app.py:1</div></div></div><div id="fvazio" class="empty" hidden>Nenhum achado com esses filtros.</div></div>
+
+  <footer>Gerado pelo Security Gate — triagem automática de segurança.
+  Não substitui revisão humana.</footer>
+</div>
+<div id="tip" role="tooltip"></div>
+<script>
+(function(){
+  var tip=document.getElementById('tip');
+  document.querySelectorAll('.bars .brow').forEach(function(r){
+    r.addEventListener('mousemove',function(e){
+      tip.textContent=r.getAttribute('data-tip');tip.style.display='block';
+      tip.style.left=(e.clientX+14)+'px';tip.style.top=(e.clientY+12)+'px';});
+    r.addEventListener('mouseleave',function(){tip.style.display='none';});
+  });
+  var ativos=new Set(Array.from(document.querySelectorAll('.chipbtn')).map(function(b){return b.dataset.sev;}));
+  var sel=document.getElementById('ftool'), busca=document.getElementById('fbusca'),
+      cont=document.getElementById('fcount'), vazio=document.getElementById('fvazio');
+  function aplicar(){
+    var t=sel?sel.value:'', q=(busca?busca.value:'').toLowerCase(), n=0;
+    document.querySelectorAll('.f').forEach(function(el){
+      var ok=ativos.has(el.dataset.sev)&&(!t||el.dataset.tool===t)&&
+             (!q||el.dataset.busca.indexOf(q)>=0);
+      el.hidden=!ok; if(ok)n++;});
+    if(cont)cont.textContent=n; if(vazio)vazio.hidden=n>0;
+  }
+  document.querySelectorAll('.chipbtn').forEach(function(b){
+    b.addEventListener('click',function(){
+      var on=b.getAttribute('aria-pressed')==='true';
+      b.setAttribute('aria-pressed',on?'false':'true');
+      if(on)ativos.delete(b.dataset.sev);else ativos.add(b.dataset.sev);aplicar();});
+  });
+  if(sel)sel.addEventListener('change',aplicar);
+  if(busca)busca.addEventListener('input',aplicar);
+})();
+</script>
+</body>
+</html>

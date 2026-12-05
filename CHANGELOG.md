@@ -1,0 +1,74 @@
+# Histórico de versões
+
+Formato baseado em [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/).
+Versões seguem [SemVer](https://semver.org/lang/pt-BR/): `MAIOR.MENOR.CORREÇÃO`.
+
+## [5.2.0] — 2026-12-05
+
+### Adicionado
+- Agrupamento: o mesmo problema apontado por scanners diferentes (mesmo
+  arquivo, linha e categoria) vira um item só, com a maior gravidade e
+  "também apontado por: ...". No exemplo com custom + bandit + semgrep:
+  36 apontamentos → 19 problemas. `--no-group` / `group = false` desligam.
+  SARIF, baseline e exceções continuam por scanner.
+- Regras próprias SG016 (command injection), SG017 (`eval`/`exec` com dado
+  do usuário), SG018 (pickle/`yaml.load` inseguro), SG019 (JWT sem
+  verificação) e SG020 (open redirect).
+
+### Corrigido
+- SG009 não acusa mais `jwt.decode(..., verify=False)` (isso agora é o SG019).
+- SG001 agora detecta `debug=True` em `app.run(...)` quebrado em várias linhas
+  (formato do black). Antes só pegava quando tudo estava na mesma linha.
+- SG004 agora detecta SQL montado numa variável antes do `execute()`
+  (`q = f"SELECT ... {x}"` e depois `cur.execute(q)`), inclusive com `+=`.
+  O achado aponta a linha do `execute` e diz em que linha o SQL foi montado.
+  O mesmo SQL executado várias vezes gera um achado só.
+
+## [5.1.0] — 2026-12-05
+
+### Adicionado
+- Instalação como pacote: `pip install .` cria o comando `security-gate`
+  (também funciona `python -m security_gate`). O arquivo único continua
+  funcionando sozinho, como antes.
+- `pyproject.toml` com metadados, extras `[scanners]` e `[dev]`.
+- Suíte de testes com `pytest` (`tests/`): 100+ testes, incluindo caso
+  positivo e negativo para cada regra própria.
+- `LICENSE` (MIT), este `CHANGELOG.md`, `.gitignore` e `.pre-commit-hooks.yaml`.
+- Configuração do Ruff (qualidade de código) no `pyproject.toml`.
+
+### Corrigido
+- `--timeout 0` e `--jobs 0` eram aceitos em silêncio e trocados pelo valor
+  padrão; agora dão erro de uso (código de saída 2).
+
+### Alterado
+- Ajustes de estilo apontados pelo Ruff, sem mudança de comportamento.
+
+## [5.0] — 2026-12-05
+### Adicionado
+- `--sarif`: saída SARIF 2.1.0 (VS Code SARIF Viewer, aba Security do GitHub).
+- `--report-html`: relatório HTML com gráfico, filtros e busca; offline;
+  tema claro/escuro.
+- `--init-ci`: cria o workflow do GitHub Actions.
+
+## [4.0] — 2026-12-05
+### Adicionado
+- Baseline (`--baseline-create`): só problemas novos reprovam.
+- Comentário `# gate: ignore REGRA (motivo)` para falso alarme no código.
+- `--changed [REF]`: analisa só arquivos alterados no git.
+- Scanners em paralelo, `--timeout`, `--jobs` e `--strict`.
+
+## [3.0] — 2026-12-05
+### Adicionado
+- Scanner `custom` com 15 regras próprias para Flask/Supabase.
+- Scanner `osv-scanner` (dependências Python e JavaScript).
+- Arquivo de configuração `security_gate.toml` e lista de exceções.
+
+## [2.0] — 2026-12-05
+### Adicionado
+- `--exclude`, `--report-json`, `--report-md`, `--ai-prompt`, `--quiet`.
+### Corrigido
+- Erro de codificação dos símbolos ✔/✘ no terminal do Windows.
+
+## [1.0] — 2026-12-05
+- Primeira versão: bandit, semgrep, pip-audit e gitleaks com política
+  PASSOU/REPROVOU.

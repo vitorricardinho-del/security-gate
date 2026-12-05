@@ -1,0 +1,11 @@
+# Permite usar o Security Gate com o pre-commit (https://pre-commit.com):
+# o gate roda sozinho antes de cada "git commit" e bloqueia se reprovar.
+# Como usar num projeto: veja a seção "pre-commit" do README.
+- id: security-gate
+  name: Security Gate
+  description: Roda o Security Gate e bloqueia o commit se reprovar.
+  entry: security-gate
+  args: [".", "--changed", "--exclude", "--quiet"]
+  language: python
+  pass_filenames: false
+  always_run: true

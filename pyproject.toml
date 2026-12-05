@@ -1,0 +1,72 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "security-gate"
+dynamic = ["version"]   # vem de __version__ dentro do security_gate.py
+description = "Portão de segurança para código: roda vários scanners e decide PASSOU/REPROVOU."
+readme = "README.md"
+requires-python = ">=3.10"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Vitor" }]
+keywords = ["security", "sast", "devsecops", "flask", "supabase", "sarif", "security-gate"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "Natural Language :: Portuguese (Brazilian)",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Topic :: Security",
+    "Topic :: Software Development :: Quality Assurance",
+]
+# Nada obrigatório além do Python. O tomli só entra no Python 3.10,
+# para ler o security_gate.toml (do 3.11 em diante isso já vem no Python).
+dependencies = ['tomli>=2; python_version < "3.11"']
+
+[project.optional-dependencies]
+# pip install ".[scanners]"  -> instala junto os scanners que existem no pip
+scanners = ["bandit", "pip-audit", "semgrep"]
+# pip install ".[dev]"       -> ferramentas para desenvolver o próprio gate
+dev = ["pytest>=8", "ruff>=0.6", "pyyaml"]
+
+[project.scripts]
+security-gate = "security_gate:main"
+
+[tool.setuptools]
+py-modules = ["security_gate"]
+
+[tool.setuptools.dynamic]
+version = { attr = "security_gate.__version__" }
+
+# --------------------------------------------------------------------------- #
+# Testes
+# --------------------------------------------------------------------------- #
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"
+
+# --------------------------------------------------------------------------- #
+# Qualidade de código (ruff check .)
+# --------------------------------------------------------------------------- #
+[tool.ruff]
+line-length = 110
+target-version = "py310"
+extend-exclude = ["security_gate_v*_backup.py"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "B", "UP", "SIM", "PL"]
+ignore = [
+    "E501",     # linhas longas: as mensagens em português ficam mais legíveis inteiras
+    "PLR0911", "PLR0912", "PLR0913", "PLR0915", "PLR0917",  # funções grandes (main, self_test)
+    "PLR2004",  # números "mágicos" em testes e limites
+    "PLW0603",  # global _QUIET / _CUSTOM_DISABLED (estado da CLI)
+    "PLC0415",  # import dentro de função (tomllib/yaml opcionais)
+    "SIM108",
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["S101", "PLR2004", "B011"]

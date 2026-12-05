@@ -1,0 +1,22 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+
+# Segredos
+.env
+.env.*
+
+# Relatórios gerados pelo gate (não precisam ir pro git)
+relatorio_seguranca.*
+security_gate.sarif
+corrigir.txt
+
+# Versões antigas guardadas localmente
+security_gate_v*_backup.py
