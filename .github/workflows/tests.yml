@@ -1,0 +1,43 @@
+# Testes do próprio Security Gate: rodam a cada push e pull request.
+name: testes
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  testes:
+    name: Python ${{ matrix.python }} · ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        python: ["3.10", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0  # os testes do --changed usam o histórico do git
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+
+      - name: Instalar
+        run: python -m pip install ".[dev]"
+
+      - name: Qualidade de código (ruff)
+        run: ruff check .
+
+      - name: Testes (pytest)
+        run: pytest
+
+      - name: Auto-teste
+        run: python security_gate.py --self-test
+
+      - name: Comando instalado
+        run: security-gate --version
