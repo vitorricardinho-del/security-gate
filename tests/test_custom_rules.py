@@ -62,6 +62,14 @@ CASOS = [
      "jwt.decode(t, CHAVE, algorithms=['RS256'])\n"),
     ("SG020", "views.py", "return redirect(request.args.get('next'))\n",
      "return redirect(url_for('inicio'))\n"),
+    ("SG021", "arq.py", "return send_file(request.args['arquivo'])\n",
+     "return send_from_directory(PASTA, secure_filename(request.args['arquivo']))\n"),
+    ("SG021", "arq.py", "with open(request.args.get('p')) as f:\n",
+     "with open(CAMINHO_FIXO) as f:\n"),
+    ("SG021", "arq.py", "caminho = os.path.join(PASTA, request.form['nome'])\n",
+     "caminho = os.path.join(PASTA, secure_filename(request.form['nome']))\n"),
+    ("SG022", "up.py", "arquivo.save(os.path.join(PASTA, arquivo.filename))\n",
+     "arquivo.save(os.path.join(PASTA, secure_filename(arquivo.filename)))\n"),
 ]
 
 
@@ -193,6 +201,29 @@ def test_jwt_decode_verify_false_e_sg019_e_nao_sg009(projeto):
     raiz = projeto({"auth.py": "jwt.decode(t, verify=False)\n"})
     achados = regras(rodar_custom(raiz))
     assert "SG019" in achados and "SG009" not in achados
+
+
+def test_sg018_yaml_load_do_ruamel_nao_acusa(projeto):
+    raiz = projeto({
+        "ruamel_ok.py": "from ruamel.yaml import YAML\nyaml = YAML(typ='safe')\ncfg = yaml.load(f)\n",
+        "pyyaml.py": "import yaml\ncfg = yaml.load(f)\n",
+        "pickle_ruamel.py": "import ruamel.yaml\nobj = pickle.loads(request.data)\n",
+    })
+    achados = {(f.file, f.rule) for f in rodar_custom(raiz)}
+    assert ("pyyaml.py", "SG018") in achados
+    assert ("ruamel_ok.py", "SG018") not in achados
+    assert ("pickle_ruamel.py", "SG018") in achados  # o pickle continua valendo
+
+
+def test_urlopen_nao_e_path_traversal(projeto):
+    raiz = projeto({"a.py": "urlopen(request.args['u'])\n"})
+    assert "SG021" not in regras(rodar_custom(raiz))
+
+
+def test_list_rules_sem_regra_repetida(capsys):
+    sg.list_rules()
+    linhas = [x for x in capsys.readouterr().out.splitlines() if x.strip().startswith("SG018")]
+    assert len(linhas) == 1
 
 
 def test_list_rules_cobre_todas_as_regras():

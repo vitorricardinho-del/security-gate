@@ -3,6 +3,23 @@
 Formato baseado em [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/).
 Versões seguem [SemVer](https://semver.org/lang/pt-BR/): `MAIOR.MENOR.CORREÇÃO`.
 
+## [5.3.0] — 2026-12-05
+
+### Adicionado
+- Agrupamento de dependências: o mesmo pacote com a mesma vulnerabilidade
+  (algum id ou apelido em comum: CVE, GHSA, PYSEC) vira um item só, venha do
+  pip-audit, do osv-scanner ou dos dois. Testado com dados reais da base OSV
+  (flask, requests e jinja2 antigos): as 15 vulnerabilidades dos dois
+  scanners viram 15 itens, cada grupo com uma única CVE.
+- Os achados de dependência guardam `package` e `aliases` (também no JSON).
+- Regras próprias SG021 (path traversal: `send_file`/`open`/`os.path.join`
+  com `request.args`) e SG022 (upload salvo sem `secure_filename`).
+
+### Corrigido
+- SG018 não acusa mais `yaml.load` em arquivos que importam `ruamel`
+  (o `YAML().load` do ruamel é seguro). O `pickle.loads(request...)` continua
+  sendo acusado em qualquer arquivo.
+
 ## [5.2.0] — 2026-12-05
 
 ### Adicionado

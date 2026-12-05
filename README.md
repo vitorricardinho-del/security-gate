@@ -49,9 +49,9 @@ pip install semgrep
 | `osv-scanner` | Dependências Python **e** JavaScript (base do Google) | Sim |
 | `gitleaks`    | Segredos vazados (API keys, senhas, tokens)        | Sim |
 
-> `pip-audit` e `osv-scanner` podem apontar a mesma vulnerabilidade de
-> biblioteca Python. Se incomodar, rode só um deles com `--only` ou no
-> `security_gate.toml`.
+> `pip-audit` e `osv-scanner` costumam apontar a mesma vulnerabilidade de
+> biblioteca Python (com ids diferentes, ex: `PYSEC-...` e `GHSA-...`). Desde a
+> v5.3 o gate reconhece isso pela CVE e mostra um item só.
 
 ## 2. Rodar
 
@@ -260,7 +260,7 @@ esta pasta estiver publicada no GitHub, num projeto seu crie o arquivo
 ```yaml
 repos:
   - repo: https://github.com/vitorricardinho-del/security-gate
-    rev: v5.2.0
+    rev: v5.3.0
     hooks:
       - id: security-gate
 ```
@@ -303,6 +303,20 @@ por scanner, e baseline e exceções continuam valendo por scanner.
 **5 regras próprias novas** (SG016 a SG020): command injection, `eval`/`exec`,
 desserialização insegura, JWT sem verificação e open redirect. Veja a tabela
 na seção 6.
+
+### Novidades da v5.3
+
+**Dependências sem repetição.** O pip-audit e o osv-scanner chamam a mesma
+falha por nomes diferentes (`PYSEC-2019-179`, `GHSA-5wv5-...`). Agora o gate
+junta o que tem o mesmo id ou CVE no mesmo pacote. No projeto de exemplo
+(flask, requests e jinja2 antigos), as 15 vulnerabilidades apontadas pelos dois
+scanners aparecem 15 vezes, e não 30.
+
+**Duas regras novas para Flask:** SG021 (caminho de arquivo vindo do usuário,
+path traversal) e SG022 (upload salvo sem `secure_filename`).
+
+**Menos falso alarme:** o SG018 não acusa mais `yaml.load` em arquivos que
+usam `ruamel.yaml` (que é seguro por padrão).
 
 ## 3. A política (o "portão" de verdade)
 
@@ -357,6 +371,8 @@ linhas comentadas e o próprio `security_gate.py`.
 | SG018 | HIGH | `pickle.loads(request...)` ou `yaml.load` sem `SafeLoader` |
 | SG019 | HIGH | verificação do JWT desligada (`verify_signature: False`, alg `none`) |
 | SG020 | MEDIUM | `redirect(request.args...)` (open redirect) |
+| SG021 | HIGH | caminho de arquivo vindo do usuário: `send_file`/`open`/`os.path.join` com `request.args` (path traversal) |
+| SG022 | MEDIUM | upload salvo com `arquivo.filename` sem `secure_filename` |
 
 O SG001 também pega `app.run(` quebrado em várias linhas, e o SG004 também pega
 SQL montado numa variável antes do `execute()`.

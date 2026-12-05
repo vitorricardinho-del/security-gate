@@ -73,7 +73,7 @@ from pathlib import Path
 from collections.abc import Callable
 from urllib.parse import quote
 
-__version__ = "5.2.0"
+__version__ = "5.3.0"
 
 # --------------------------------------------------------------------------- #
 # Saída em UTF-8 (evita erro de símbolos no terminal do Windows)
@@ -154,6 +154,8 @@ class Finding:
     rule: str = ""     # id da regra (ex: B105, SG001, GHSA-..., generic-api-key)
     fix: str = ""      # dica de correção (quando houver)
     also: list["Finding"] = field(default_factory=list)  # mesmo problema, outros scanners
+    package: str = ""  # dependência vulnerável (pip-audit / osv-scanner)
+    aliases: list[str] = field(default_factory=list)  # ids da vuln: PYSEC, CVE, GHSA...
 
     def sev_rank(self) -> int:
         return SEVERITY_ORDER.get(self.severity.upper(), 0)
@@ -366,8 +368,15 @@ LINE_RULES = [
     },
     {
         "id": "SG018", "sev": "HIGH", "ext": PY_EXT,
-        "re": re.compile(r"pickle\.loads?\([^)]*request\."
-                         r"|yaml\.(unsafe_)?load\((?![^)]*Loader\s*=\s*(yaml\.)?C?SafeLoader)"),
+        "re": re.compile(r"pickle\.loads?\([^)]*request\."),
+        "msg": "Desserialização insegura (pickle/yaml.load podem executar código)",
+        "fix": "Use json para dados externos; para YAML use yaml.safe_load().",
+    },
+    {
+        # mesma regra, parte do YAML: o ruamel.yaml (YAML().load) é seguro por padrão
+        "id": "SG018", "sev": "HIGH", "ext": PY_EXT,
+        "re": re.compile(r"yaml\.(unsafe_)?load\((?![^)]*Loader\s*=\s*(yaml\.)?C?SafeLoader)"),
+        "unless_file": re.compile(r"(?m)^\s*(from|import)\s+ruamel\b"),
         "msg": "Desserialização insegura (pickle/yaml.load podem executar código)",
         "fix": "Use json para dados externos; para YAML use yaml.safe_load().",
     },
@@ -385,6 +394,23 @@ LINE_RULES = [
         "msg": "Redirect para endereço vindo do usuário (open redirect, usado em phishing)",
         "fix": "Só redirecione para caminhos internos: confira que começa com '/' e não com '//', "
                "ou use url_for().",
+    },
+    {
+        "id": "SG021", "sev": "HIGH", "ext": PY_EXT,
+        "re": re.compile(r"(\bsend_file|(?<![\w.])open|os\.path\.join)\([^)]*"
+                         r"request\.(args|form|values|view_args)\b"),
+        "unless": re.compile(r"secure_filename\("),
+        "msg": "Caminho de arquivo vindo do usuário (path traversal: lê qualquer arquivo do servidor)",
+        "fix": "Use send_from_directory(PASTA, secure_filename(nome)) ou uma lista de arquivos "
+               "permitidos.",
+    },
+    {
+        "id": "SG022", "sev": "MEDIUM", "ext": PY_EXT,
+        "re": re.compile(r"\.save\([^)]*\.filename\b"),
+        "unless": re.compile(r"secure_filename\("),
+        "msg": "Upload salvo com o nome enviado pelo usuário (sem secure_filename)",
+        "fix": "from werkzeug.utils import secure_filename; "
+               "arquivo.save(os.path.join(PASTA, secure_filename(arquivo.filename))).",
     },
 ]
 
@@ -600,13 +626,14 @@ def run_custom(ctx: ScanContext) -> list[Finding]:
             continue
         rel = _rel(p, path)
         lines = texto.splitlines()
+        regras = [r for r in LINE_RULES
+                  if ext in r["ext"] and r["id"] not in _CUSTOM_DISABLED
+                  and not (r.get("unless_file") and r["unless_file"].search(texto))]
 
         for n, linha in enumerate(lines, 1):
             if _is_comment(linha, ext):
                 continue
-            for r in LINE_RULES:
-                if ext not in r["ext"] or r["id"] in _CUSTOM_DISABLED:
-                    continue
+            for r in regras:
                 if r["re"].search(linha) and not (r.get("unless") and r["unless"].search(linha)):
                     findings.append(Finding(
                         tool="custom", severity=r["sev"], rule=r["id"],
@@ -702,6 +729,7 @@ def run_pip_audit(ctx: ScanContext) -> list[Finding]:
                 file="requirements.txt" if req.exists() else "(ambiente)",
                 rule=vid,
                 fix=f"Atualize {name} para {fixv}." if fixv else "",
+                package=name, aliases=[vid, *(vuln.get("aliases") or [])],
             ))
     return findings
 
@@ -758,6 +786,11 @@ def parse_osv_json(data: dict, excludes: list[str]) -> list[Finding]:
                     tool="osv-scanner", severity=sev, message=msg,
                     file=origem, rule=principal,
                     fix=f"Atualize {nome} para uma versão corrigida.",
+                    package=nome,
+                    aliases=list(dict.fromkeys([
+                        *ids, *(g.get("aliases") or []),
+                        *(a for vid in ids for a in (vulns.get(vid, {}) or {}).get("aliases") or []),
+                    ])),
                 ))
     return findings
 
@@ -1016,6 +1049,7 @@ ISSUE_CATEGORIES = [
                                    r"|\bSG018\b")),
     ("jwt-verify", re.compile(r"(?i)verify_signature|unverified.?jwt|jwt.?none|\bSG019\b")),
     ("open-redirect", re.compile(r"(?i)open.?redirect|\bSG020\b")),
+    ("path-traversal", re.compile(r"(?i)path.?traversal|secure_filename|\bSG02[12]\b")),
     ("hardcoded-secret", re.compile(r"(?i)secret|password|api.?key|private.?key|\bjwt\b|token"
                                     r"|\bB10[5-7]\b|\bSG00[23]\b|\bSG01[13]\b")),
 ]
@@ -1033,11 +1067,63 @@ def _primary_rank(f: Finding):
             ordem.index(f.tool) if f.tool in ordem else len(ordem))
 
 
+def _pkg_key(nome: str) -> str:
+    return re.sub(r"[-_.]+", "-", nome).lower()
+
+
+def _merge(membros: list[Finding]) -> Finding:
+    membros = sorted(membros, key=_primary_rank)
+    principal, outros = membros[0], membros[1:]
+    principal.also = [*principal.also, *outros]
+    if not principal.fix:
+        principal.fix = next((m.fix for m in outros if m.fix), "")
+    return principal
+
+
+def _group_dependencies(findings: list[Finding]) -> list[Finding]:
+    """
+    pip-audit e osv-scanner costumam apontar a MESMA vulnerabilidade com ids
+    diferentes (PYSEC-... x GHSA-...). Se o pacote é o mesmo e algum id/apelido
+    (CVE, GHSA, PYSEC) bate, vira um item só.
+    """
+    grupos: list[tuple[str, set[str], list[Finding]]] = []
+    ordem: list[object] = []
+    for f in findings:
+        if not (f.package and f.aliases):
+            ordem.append(f)
+            continue
+        pkg, ids = _pkg_key(f.package), {a.upper() for a in f.aliases}
+        ligados = [g for g in grupos if g[0] == pkg and g[1] & ids]
+        if not ligados:
+            novo = (pkg, ids, [f])
+            grupos.append(novo)
+            ordem.append(novo)
+            continue
+        alvo = ligados[0]
+        alvo[1].update(ids)
+        alvo[2].append(f)
+        for g in ligados[1:]:  # f ligou dois grupos: junta tudo no primeiro
+            alvo[1].update(g[1])
+            alvo[2].extend(g[2])
+            grupos = [x for x in grupos if x is not g]
+            ordem = [x for x in ordem if x is not g]
+    resultado = []
+    for item in ordem:
+        if isinstance(item, Finding):
+            resultado.append(item)
+        else:
+            membros = item[2]
+            resultado.append(membros[0] if len(membros) == 1 else _merge(membros))
+    return resultado
+
+
 def group_findings(findings: list[Finding]) -> list[Finding]:
     """
-    Junta o mesmo problema apontado por scanners diferentes (mesmo arquivo, linha
-    e categoria). O item que fica guarda os outros em .also; a gravidade é a maior.
+    Junta o mesmo problema apontado por scanners diferentes: no código (mesmo
+    arquivo, linha e categoria) e nas dependências (mesmo pacote e vulnerabilidade).
+    O item que fica guarda os outros em .also; a gravidade é a maior.
     """
+    findings = _group_dependencies(findings)
     grupos: dict[tuple, list[Finding]] = {}
     saida: list[Finding | tuple] = []
     for f in findings:
@@ -1060,11 +1146,7 @@ def group_findings(findings: list[Finding]) -> list[Finding]:
         if len({m.tool for m in membros}) < 2:
             resultado.extend(membros)  # só um scanner: nada a juntar
             continue
-        principal, outros = membros[0], membros[1:]
-        principal.also = [*principal.also, *outros]
-        if not principal.fix:
-            principal.fix = next((m.fix for m in outros if m.fix), "")
-        resultado.append(principal)
+        resultado.append(_merge(membros))
     return resultado
 
 
