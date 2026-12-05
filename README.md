@@ -260,7 +260,7 @@ esta pasta estiver publicada no GitHub, num projeto seu crie o arquivo
 ```yaml
 repos:
   - repo: https://github.com/vitorricardinho-del/security-gate
-    rev: v5.3.0
+    rev: v5.4.0
     hooks:
       - id: security-gate
 ```
@@ -318,6 +318,31 @@ path traversal) e SG022 (upload salvo sem `secure_filename`).
 **Menos falso alarme:** o SG018 não acusa mais `yaml.load` em arquivos que
 usam `ruamel.yaml` (que é seguro por padrão).
 
+### Novidades da v5.4
+
+**RLS do Supabase nas migrações `.sql`.** O gate agora lê os arquivos `.sql`
+e acusa o erro número 1 em projetos Supabase: tabela criada sem
+`enable row level security` (com a chave anon, qualquer pessoa lê e altera os
+dados dela). O `enable` pode estar em outra migração: o gate olha todas juntas.
+Também pega RLS desligado, policy aberta (`using (true)`), função
+`security definer` sem `search_path` e `grant` de escrita para `anon`
+(regras SG023 a SG027). Se você ligou o RLS pelo painel, marque a linha com
+`-- gate: ignore SG023`.
+
+**Respeita o `.gitignore`.** Arquivos que o git ignora (backups, `.env`, dados
+locais) não vão para o GitHub, então não reprovam mais. O relatório mostra
+quantos achados ficaram de fora. Para incluir de novo:
+
+```bash
+python security_gate.py . --no-gitignore
+```
+
+Ou `gitignore = false` no `security_gate.toml`.
+
+**Menos falso alarme:** o SG010 não acusa mais `{{ dados | tojson | safe }}`
+(o `tojson` já protege contra XSS), e o aviso de `host='0.0.0.0'` do bandit e
+do semgrep vira um item só.
+
 ## 3. A política (o "portão" de verdade)
 
 É a regra que decide. Por padrão: **reprova se achar `HIGH` ou `CRITICAL`**,
@@ -373,6 +398,11 @@ linhas comentadas e o próprio `security_gate.py`.
 | SG020 | MEDIUM | `redirect(request.args...)` (open redirect) |
 | SG021 | HIGH | caminho de arquivo vindo do usuário: `send_file`/`open`/`os.path.join` com `request.args` (path traversal) |
 | SG022 | MEDIUM | upload salvo com `arquivo.filename` sem `secure_filename` |
+| SG023 | HIGH | `.sql`: `create table` sem `enable row level security` |
+| SG024 | HIGH | `.sql`: `disable row level security` |
+| SG025 | HIGH | `.sql`: policy `using (true)` para anon/public (MEDIUM se for só leitura ou só usuários logados alterando) |
+| SG026 | MEDIUM | `.sql`: função `security definer` sem `set search_path` |
+| SG027 | MEDIUM | `.sql`: `grant` de insert/update/delete/all para `anon` ou `public` |
 
 O SG001 também pega `app.run(` quebrado em várias linhas, e o SG004 também pega
 SQL montado numa variável antes do `execute()`.

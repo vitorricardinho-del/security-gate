@@ -36,6 +36,8 @@ CASOS = [
     ("SG008", "config.py", "SESSION_COOKIE_SECURE = False\n", "SESSION_COOKIE_SECURE = True\n"),
     ("SG009", "api.py", "requests.get(url, verify=False)\n", "requests.get(url, timeout=10)\n"),
     ("SG010", "templates/a.html", "<div>{{ texto|safe }}</div>\n", "<div>{{ texto }}</div>\n"),
+    ("SG010", "templates/b.html", "<div>{{ x | tojson }}{{ y|safe }}</div>\n",
+     "<script>var d = {{ dados | tojson | safe }};</script>\n"),
     ("SG011", "ia.py", "CHAVE = 'AIzaSyA1234567890abcdefghijklmnopqrstuv'\n",
      "CHAVE = os.getenv('GEMINI_API_KEY')\n"),
     ("SG011", "static/ia.js", "const k = 'sk-proj-abcdefghijklmnopqrstuvwx';\n",
@@ -228,4 +230,5 @@ def test_list_rules_sem_regra_repetida(capsys):
 
 def test_list_rules_cobre_todas_as_regras():
     ids_linha = {r["id"] for r in sg.LINE_RULES}
-    assert ids_linha | {"SG013", "SG014", "SG015"} == set(sg.RULE_INFO)
+    extras = {"SG013", "SG014", "SG015", "SG023", "SG024", "SG025", "SG026", "SG027"}
+    assert ids_linha | extras == set(sg.RULE_INFO)

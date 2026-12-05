@@ -83,3 +83,11 @@ def test_cli_no_group(projeto, cli):
     raiz = projeto({"app.py": "x = 1\n"})
     r = cli(raiz, "--only", "custom", "--no-group", "--no-config")
     assert r.returncode == 0, r.stdout + r.stderr
+
+
+def test_host_0000_bandit_e_semgrep_viram_um():
+    b = sg.Finding("bandit", "MEDIUM", "Possible binding to all interfaces.", "app.py", 9, "B104")
+    s = sg.Finding("semgrep", "MEDIUM", "Running flask app with host 0.0.0.0 could expose the "
+                   "server publicly.", "app.py", 9,
+                   "python.flask.security.audit.app-run-param-config.avoid_app_run_with_bad_host")
+    assert len(sg.group_findings([b, s])) == 1

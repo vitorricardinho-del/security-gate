@@ -73,7 +73,7 @@ from pathlib import Path
 from collections.abc import Callable
 from urllib.parse import quote
 
-__version__ = "5.3.0"
+__version__ = "5.4.0"
 
 # --------------------------------------------------------------------------- #
 # Saída em UTF-8 (evita erro de símbolos no terminal do Windows)
@@ -173,6 +173,7 @@ class ScanContext:
     excludes: list[str] = field(default_factory=list)
     changed: list[str] | None = None   # None = projeto todo; lista = só esses arquivos
     timeout: int = DEFAULT_TIMEOUT
+    gitignored: set[str] | None = None  # caminhos que o .gitignore ignora (None = não filtra)
 
     def changed_abs(self, exts: set[str] | None = None) -> list[str]:
         """Arquivos alterados (caminho completo), filtrando por extensão."""
@@ -269,7 +270,8 @@ class LineCache:
 PY_EXT = {".py"}
 FRONT_EXT = {".js", ".mjs", ".ts", ".jsx", ".tsx", ".vue", ".html", ".htm"}
 TEMPLATE_EXT = {".html", ".htm", ".jinja", ".jinja2", ".j2"}
-TEXT_EXT = PY_EXT | FRONT_EXT | TEMPLATE_EXT | {".json", ".yaml", ".yml", ".toml",
+SQL_EXT = {".sql"}
+TEXT_EXT = PY_EXT | FRONT_EXT | TEMPLATE_EXT | SQL_EXT | {".json", ".yaml", ".yml", ".toml",
                                                 ".cfg", ".ini", ".txt", ".md"}
 MAX_FILE_BYTES = 1_000_000
 
@@ -335,6 +337,8 @@ LINE_RULES = [
     {
         "id": "SG010", "sev": "MEDIUM", "ext": TEMPLATE_EXT,
         "re": re.compile(r"\|\s*safe\b"),
+        # tojson já escapa < > & ' — o |safe depois dele é seguro (padrão do Flask)
+        "strip": re.compile(r"\btojson\s*\|\s*safe\b"),
         "msg": "Filtro |safe no template (desliga a proteção contra XSS)",
         "fix": "Só use |safe em conteúdo que você mesmo gerou, nunca em texto do usuário.",
     },
@@ -424,6 +428,11 @@ RULE_INFO.update({
     "SG013": ("CRITICAL", "Chave service_role do Supabase dentro do front-end"),
     "SG014": ("HIGH", ".env existe mas não está no .gitignore"),
     "SG015": ("MEDIUM", "Rota de admin sem decorator de login aparente"),
+    "SG023": ("HIGH", "Tabela do Supabase sem RLS (row level security) ligado"),
+    "SG024": ("HIGH", "RLS desligado numa tabela (disable row level security)"),
+    "SG025": ("HIGH", "Policy do RLS aberta para todos (using (true))"),
+    "SG026": ("MEDIUM", "Função SECURITY DEFINER sem search_path fixo"),
+    "SG027": ("MEDIUM", "GRANT de escrita para anon/public"),
 })
 
 
@@ -444,6 +453,8 @@ def _is_comment(line: str, ext: str) -> bool:
         return s.startswith("#")
     if ext in {".js", ".mjs", ".ts", ".jsx", ".tsx", ".vue"}:
         return s.startswith("//") or s.startswith("*") or s.startswith("/*")
+    if ext in SQL_EXT:
+        return s.startswith("--")
     return False
 
 
@@ -612,20 +623,255 @@ def _check_gitignore(root: str) -> list[Finding]:
     )]
 
 
+# --------------------------------------------------------------------------- #
+# SQL do Supabase: RLS, policies, funções e permissões (SG023–SG027)
+# --------------------------------------------------------------------------- #
+_SQL_NOME = r'((?:"[^"]+"|[\w]+)\.)?("[^"]+"|[\w]+)'
+SQL_CREATE_TABLE_RE = re.compile(
+    r"^create\s+(?:(?:global\s+|local\s+)?(temp|temporary)\s+|unlogged\s+)?table\s+"
+    r"(?:if\s+not\s+exists\s+)?" + _SQL_NOME)
+SQL_ALTER_TABLE_RE = re.compile(
+    r"^alter\s+table\s+(?:if\s+exists\s+)?(?:only\s+)?" + _SQL_NOME)
+SQL_POLICY_RE = re.compile(
+    r"^create\s+policy\s+(?:\"[^\"]+\"|[\w]+)\s+on\s+" + _SQL_NOME + r"(.*)$")
+SQL_DOLLAR_RE = re.compile(r"\$[A-Za-z_]*\$")
+SQL_ESCRITA = {"all", "insert", "update", "delete"}
+
+
+def _sql_statements(texto: str) -> list[tuple[int, str]]:
+    """
+    Quebra um arquivo .sql em comandos (separados por ';'), devolvendo
+    (linha onde o comando começa, texto). Pula comentários e não se confunde
+    com ';' dentro de 'textos' ou do corpo $$...$$ das funções (o corpo vira
+    um marcador, para as regras não olharem dentro dele).
+    """
+    comandos: list[tuple[int, str]] = []
+    buf: list[str] = []
+    linha, inicio, i, n = 1, 0, 0, len(texto)
+
+    def marca():
+        nonlocal inicio
+        if not inicio:
+            inicio = linha
+
+    while i < n:
+        c = texto[i]
+        if texto.startswith("--", i):
+            j = texto.find("\n", i)
+            i = n if j < 0 else j
+            continue
+        if texto.startswith("/*", i):
+            j = texto.find("*/", i + 2)
+            j = n if j < 0 else j + 2
+            linha += texto.count("\n", i, j)
+            buf.append(" ")
+            i = j
+            continue
+        if c == "'":
+            marca()
+            j = i + 1
+            while j < n:
+                if texto[j] == "'":
+                    if texto.startswith("''", j):
+                        j += 2
+                        continue
+                    break
+                j += 1
+            j = min(j + 1, n)
+            buf.append(texto[i:j])
+            linha += texto.count("\n", i, j)
+            i = j
+            continue
+        if c == "$":
+            m = SQL_DOLLAR_RE.match(texto, i)
+            if m:
+                marca()
+                j = texto.find(m.group(), m.end())
+                j = n if j < 0 else j + len(m.group())
+                buf.append(" $corpo$ ")
+                linha += texto.count("\n", i, j)
+                i = j
+                continue
+        if c == ";":
+            if inicio:
+                comandos.append((inicio, "".join(buf)))
+            buf, inicio = [], 0
+            i += 1
+            continue
+        if c == "\n":
+            linha += 1
+        elif not c.isspace():
+            marca()
+        buf.append(c)
+        i += 1
+    if inicio and "".join(buf).strip():
+        comandos.append((inicio, "".join(buf)))
+    return comandos
+
+
+def _sql_nome(schema: str | None, nome: str) -> tuple[str, str]:
+    """('public', 'tabela') sem aspas e em minúsculas."""
+    sc = (schema or "public.").rstrip(".").strip('"').lower()
+    return sc, nome.strip('"').lower()
+
+
+def _sql_comandos(texto: str):
+    """Comandos com espaços normalizados e em minúsculas."""
+    for linha, cmd in _sql_statements(texto):
+        yield linha, " ".join(cmd.split()).lower()
+
+
+def _sql_rls_ligado(textos: list[str]) -> set[tuple[str, str]]:
+    """Tabelas que têm 'enable row level security' em algum arquivo .sql."""
+    ligadas = set()
+    for texto in textos:
+        for _, cmd in _sql_comandos(texto):
+            m = SQL_ALTER_TABLE_RE.match(cmd)
+            if m and "enable row level security" in cmd:
+                ligadas.add(_sql_nome(m.group(1), m.group(2)))
+    return ligadas
+
+
+def _sql_papeis(resto: str) -> set[str]:
+    m = re.search(r"\bto\s+(.+?)(?=\s+using\b|\s+with\s+check\b|$)", resto)
+    if not m:
+        return {"public"}  # sem TO a policy vale para todo mundo
+    return {p.strip().strip('"') for p in m.group(1).split(",")}
+
+
+def _check_sql(texto: str, rel: str, rls_ligado: set[tuple[str, str]]) -> list[Finding]:
+    achados: list[Finding] = []
+
+    def add(regra: str, linha: int, msg: str, fix: str, sev: str | None = None):
+        if regra not in _CUSTOM_DISABLED:
+            achados.append(Finding(tool="custom", severity=sev or RULE_INFO[regra][0],
+                                   rule=regra, message=msg, file=rel, line=linha, fix=fix))
+
+    vistas: set[tuple[str, str]] = set()
+    for linha, cmd in _sql_comandos(texto):
+        m = SQL_CREATE_TABLE_RE.match(cmd)
+        if m:
+            chave = _sql_nome(m.group(2), m.group(3))
+            if (not m.group(1) and chave[0] == "public" and chave not in rls_ligado
+                    and chave not in vistas):
+                vistas.add(chave)
+                add("SG023", linha,
+                    f"Tabela '{chave[1]}' sem RLS: com a chave anon, qualquer pessoa lê e "
+                    f"altera os dados dela",
+                    f"Logo depois do create table: alter table {chave[1]} enable row level "
+                    f"security; e crie policies só para o que cada usuário pode ver. "
+                    f"(Se você já ligou o RLS pelo painel, marque: -- gate: ignore SG023)")
+            continue
+
+        m = SQL_ALTER_TABLE_RE.match(cmd)
+        if m and "disable row level security" in cmd:
+            add("SG024", linha,
+                f"RLS desligado na tabela '{_sql_nome(m.group(1), m.group(2))[1]}' "
+                f"(fica aberta para a chave anon)",
+                "Remova o 'disable row level security' e crie policies para o acesso necessário.")
+            continue
+
+        m = SQL_POLICY_RE.match(cmd)
+        if m:
+            resto = m.group(3)
+            aberta = re.search(r"\b(using|with\s+check)\s*\(\s*true\s*\)", resto)
+            if not aberta:
+                continue
+            cm = re.search(r"\bfor\s+(all|select|insert|update|delete)\b", resto)
+            comando = cm.group(1) if cm else "all"
+            papeis = _sql_papeis(resto)
+            tabela = _sql_nome(m.group(1), m.group(2))[1]
+            escreve = comando in SQL_ESCRITA
+            if papeis & {"anon", "public"}:
+                if escreve:
+                    add("SG025", linha,
+                        f"Policy em '{tabela}' deixa QUALQUER visitante gravar/alterar ({comando}) "
+                        f"— using/with check (true)",
+                        "Troque (true) por uma condição, por exemplo: using (auth.uid() = "
+                        "user_id) e use 'to authenticated'.")
+                else:
+                    add("SG025", linha,
+                        f"Policy em '{tabela}' deixa qualquer visitante ler TODAS as linhas "
+                        f"(using (true))",
+                        "Se a tabela não é pública de propósito, use: to authenticated using "
+                        "(auth.uid() = user_id).", sev="MEDIUM")
+            elif "authenticated" in papeis and escreve:
+                add("SG025", linha,
+                    f"Policy em '{tabela}' deixa qualquer usuário logado alterar ({comando}) "
+                    f"os dados de TODOS",
+                    "Limite ao dono da linha: using (auth.uid() = user_id) with check "
+                    "(auth.uid() = user_id).", sev="MEDIUM")
+            continue
+
+        if (re.match(r"^create\s+(or\s+replace\s+)?(function|procedure)\b", cmd)
+                and re.search(r"\bsecurity\s+definer\b", cmd)
+                and not re.search(r"\bset\s+search_path\b", cmd)):
+            add("SG026", linha,
+                "Função SECURITY DEFINER sem search_path fixo (roda com poder de dono e pode "
+                "ser enganada por objetos de outro schema)",
+                "Acrescente na função: set search_path = '' (e use nomes completos, ex. "
+                "public.tabela).")
+            continue
+
+        m = re.match(r"^grant\s+(.+?)\s+on\s+.+?\s+to\s+(.+)$", cmd)
+        if m:
+            privs = {p.strip().split()[0] for p in m.group(1).split(",") if p.strip()}
+            quem = {p.strip().strip('"').split()[0] for p in m.group(2).split(",") if p.strip()}
+            if privs & (SQL_ESCRITA | {"truncate"}) and quem & {"anon", "public"}:
+                add("SG027", linha,
+                    "GRANT de escrita para anon/public (só é seguro com RLS ligado e policies "
+                    "restritas)",
+                    "Dê só o necessário (ex.: grant select ... to anon) e confira o RLS da tabela.")
+    return achados
+
+
+def git_ignored_paths(root: str) -> set[str]:
+    """
+    Caminhos que o .gitignore manda ignorar (pastas terminam com '/').
+    Vazio se não for repositório git ou se o git não estiver instalado.
+    """
+    if not tool_available("git"):
+        return set()
+    base = ["git", "-c", "core.quotePath=false", "-C", root]
+    try:
+        cp = _run(base + ["ls-files", "--others", "--ignored", "--exclude-standard",
+                          "--directory", "-z"], 60)
+    except (OSError, subprocess.SubprocessError):
+        return set()
+    if cp.returncode != 0:
+        return set()
+    return {_posix(x) for x in cp.stdout.split("\0") if x}
+
+
+def _is_gitignored(rel: str, ignorados: set[str] | None) -> bool:
+    if not ignorados or not rel or rel.startswith("("):
+        return False
+    rel = _posix(rel)
+    if rel in ignorados:
+        return True
+    partes = rel.split("/")
+    return any("/".join(partes[:k]) + "/" in ignorados for k in range(1, len(partes)))
+
+
 def run_custom(ctx: ScanContext) -> list[Finding]:
     """Regras próprias para projetos Flask/Supabase. Não precisa instalar nada."""
     path = ctx.root
     findings: list[Finding] = []
     arquivos = (_iter_project_files(path, ctx.excludes) if ctx.changed is None
                 else _iter_changed_files(ctx))
+    sqls: list[tuple[str, str]] = []
     for p in arquivos:
         ext = p.suffix.lower()
+        rel = _rel(p, path)
+        if _is_gitignored(rel, ctx.gitignored):
+            continue
         try:
             texto = p.read_text(encoding="utf-8", errors="ignore")
         except OSError:
             continue
-        rel = _rel(p, path)
         lines = texto.splitlines()
+        if ext in SQL_EXT:
+            sqls.append((rel, texto))
         regras = [r for r in LINE_RULES
                   if ext in r["ext"] and r["id"] not in _CUSTOM_DISABLED
                   and not (r.get("unless_file") and r["unless_file"].search(texto))]
@@ -634,7 +880,8 @@ def run_custom(ctx: ScanContext) -> list[Finding]:
             if _is_comment(linha, ext):
                 continue
             for r in regras:
-                if r["re"].search(linha) and not (r.get("unless") and r["unless"].search(linha)):
+                alvo = r["strip"].sub("", linha) if r.get("strip") else linha
+                if r["re"].search(alvo) and not (r.get("unless") and r["unless"].search(linha)):
                     findings.append(Finding(
                         tool="custom", severity=r["sev"], rule=r["id"],
                         message=r["msg"], file=rel, line=n, fix=r["fix"],
@@ -657,6 +904,23 @@ def run_custom(ctx: ScanContext) -> list[Finding]:
             findings.extend(_check_multiline_run(lines, rel))
         if ext in PY_EXT and "SG004" not in _CUSTOM_DISABLED:
             findings.extend(_check_indirect_sql(lines, rel))
+
+    if sqls:
+        # o 'enable row level security' pode estar em outra migração: olha todas
+        if ctx.changed is None:
+            todos = [t for _, t in sqls]
+        else:
+            todos = []
+            for p in _iter_project_files(path, ctx.excludes):
+                if (p.suffix.lower() in SQL_EXT
+                        and not _is_gitignored(_rel(p, path), ctx.gitignored)):
+                    try:
+                        todos.append(p.read_text(encoding="utf-8", errors="ignore"))
+                    except OSError:
+                        continue
+        ligadas = _sql_rls_ligado(todos)
+        for rel, texto in sqls:
+            findings.extend(_check_sql(texto, rel, ligadas))
 
     checar_gitignore = ctx.changed is None or any(
         Path(r).name in (".gitignore", ".env") for r in ctx.changed)
@@ -912,7 +1176,7 @@ def git_changed_files(root: str, ref: str, excludes: list[str]) -> list[str]:
 # Exceções no código (# gate: ignore) e baseline
 # =========================================================================== #
 INLINE_RE = re.compile(r"gate:\s*ignore\b(.*)", re.IGNORECASE)
-COMMENT_STARTS = ("#", "//", "<!--", "/*", "*", "{#")
+COMMENT_STARTS = ("#", "//", "<!--", "/*", "*", "{#", "--")
 
 
 def _parse_inline(texto: str) -> set[str] | None:
@@ -1003,6 +1267,7 @@ class GateResult:
     failed: list[str] = field(default_factory=list)
     ignored_count: int = 0        # removidos pela lista ignore (.toml / --ignore)
     inline_ignored: int = 0       # removidos por "# gate: ignore" no código
+    gitignored_count: int = 0     # em arquivos que o .gitignore ignora
     baseline_count: int = 0       # já existiam (baseline)
     baseline_resolved: int = 0    # estavam no baseline e sumiram
     baseline_file: str = ""
@@ -1049,6 +1314,7 @@ ISSUE_CATEGORIES = [
                                    r"|\bSG018\b")),
     ("jwt-verify", re.compile(r"(?i)verify_signature|unverified.?jwt|jwt.?none|\bSG019\b")),
     ("open-redirect", re.compile(r"(?i)open.?redirect|\bSG020\b")),
+    ("bind-all", re.compile(r"(?i)binding to all interfaces|0\.0\.0\.0|bad.host|\bB104\b")),
     ("path-traversal", re.compile(r"(?i)path.?traversal|secure_filename|\bSG02[12]\b")),
     ("hardcoded-secret", re.compile(r"(?i)secret|password|api.?key|private.?key|\bjwt\b|token"
                                     r"|\bB10[5-7]\b|\bSG00[23]\b|\bSG01[13]\b")),
@@ -1266,6 +1532,12 @@ def run_gate(ctx: ScanContext, fail_on: list[str], only: list[str] | None,
     for f in brutos:
         f.file = _normalize_file(f.file, root_abs, cwd)
 
+    # Arquivos que o .gitignore ignora não vão pro GitHub: não reprovam
+    if ctx.gitignored:
+        antes = len(brutos)
+        brutos = [f for f in brutos if not _is_gitignored(f.file, ctx.gitignored)]
+        result.gitignored_count = antes - len(brutos)
+
     # Modo --changed: fica só o que está nos arquivos alterados
     if ctx.changed is not None:
         alterados = set(ctx.changed)
@@ -1330,6 +1602,9 @@ def print_report(result: GateResult, fail_on: list[str]) -> None:
                   f"corrigidos — rode --baseline-create para atualizar.{C.END}")
         if result.inline_ignored:
             print(f"{C.GRAY}Ignorados no código (gate: ignore): {result.inline_ignored}{C.END}")
+        if result.gitignored_count:
+            print(f"{C.GRAY}Em arquivos do .gitignore (não contam): {result.gitignored_count} "
+                  f"— use --no-gitignore para incluir{C.END}")
         if result.ignored_count:
             print(f"{C.GRAY}Ignorados pela lista de exceções: {result.ignored_count}{C.END}")
         politica = f"reprova se houver {', '.join(fail_on)}"
@@ -1383,6 +1658,7 @@ def to_dict(result: GateResult) -> dict:
                      "ja_existiam": result.baseline_count,
                      "corrigidos_desde_o_baseline": result.baseline_resolved},
         "ignorados_no_codigo": result.inline_ignored,
+        "ignorados_pelo_gitignore": result.gitignored_count,
         "ignorados_por_excecao": result.ignored_count,
         "tempo_por_scanner_s": result.timings,
         "tempo_total_s": result.total_seconds,
@@ -1415,6 +1691,8 @@ def to_markdown(result: GateResult) -> str:
                          if result.baseline_resolved else ""))
     if result.inline_ignored:
         linhas.append(f"- **Ignorados no código (gate: ignore):** {result.inline_ignored}")
+    if result.gitignored_count:
+        linhas.append(f"- **Em arquivos do .gitignore (não contam):** {result.gitignored_count}")
     if result.ignored_count:
         linhas.append(f"- **Ignorados por exceção:** {result.ignored_count}")
     linhas.append(f"- **Tempo total:** {result.total_seconds:.1f}s")
@@ -1780,6 +2058,8 @@ def to_html(result: GateResult) -> str:
         meta.append(("Baseline", txt))
     if result.inline_ignored:
         meta.append(("Ignorados no código", str(result.inline_ignored)))
+    if result.gitignored_count:
+        meta.append(("Em arquivos do .gitignore", str(result.gitignored_count)))
     if result.ignored_count:
         meta.append(("Ignorados por exceção", str(result.ignored_count)))
     meta_html = "".join(f"<li><b>{e(k)}</b><span>{e(v)}</span></li>" for k, v in meta)
@@ -2033,6 +2313,9 @@ quiet = false
 
 # Juntar o mesmo problema apontado por scanners diferentes (mesma linha)
 group = true
+
+# Pular arquivos que o .gitignore ignora (backups, .env, dados locais...)
+gitignore = true
 
 # Tempo máximo de cada scanner, em segundos
 timeout = 300
@@ -2430,6 +2713,18 @@ def _self_test_body() -> int:
         assert wf.read_text(encoding="utf-8") == "# meu workflow\n"
         ok(f"23: workflow do GitHub Actions criado; não sobrescreve o existente ({validado})")
 
+    # --- SQL do Supabase: RLS --------------------------------------------- #
+    with tempfile.TemporaryDirectory() as tmp:
+        t = Path(tmp)
+        (t / "001.sql").write_text(
+            "create table notas (id int);\ncreate table fotos (txt text default 'a;b');\n"
+            "create policy p on fotos for insert to anon with check (true);\n", encoding="utf-8")
+        (t / "002.sql").write_text("alter table fotos enable row level security;\n",
+                                   encoding="utf-8")
+        achados = [(f.rule, f.line) for f in run_custom(ScanContext(root=str(t)))]
+        assert sorted(achados) == [("SG023", 1), ("SG025", 3)], achados
+        ok("24: SQL: tabela sem RLS e policy aberta; RLS ligado em outra migração vale")
+
     print(f"\n{C.GREEN}Todos os testes passaram.{C.END}")
     return 0
 
@@ -2484,6 +2779,8 @@ def main() -> int:
     parser.add_argument("--quiet", action="store_true", help="mostra só o resultado final")
     parser.add_argument("--no-group", action="store_true",
                         help="não junta o mesmo problema apontado por scanners diferentes")
+    parser.add_argument("--no-gitignore", action="store_true",
+                        help="analisa também os arquivos que o .gitignore ignora")
     parser.add_argument("--config", metavar="ARQUIVO",
                         help=f"arquivo de configuração (padrão: <projeto>/{CONFIG_NAME})")
     parser.add_argument("--no-config", action="store_true",
@@ -2567,6 +2864,8 @@ def main() -> int:
         log(f"{C.GRAY}[gate] usando configuração: {cfg_path}{C.END}")
 
     ctx = ScanContext(root=str(alvo), excludes=excludes, timeout=timeout)
+    if not args.no_gitignore and bool(_cfg_get(cfg, "gitignore", True)):
+        ctx.gitignored = git_ignored_paths(str(alvo))
 
     # --- modo --changed ------------------------------------------------------ #
     if args.changed is not None:

@@ -3,6 +3,27 @@
 Formato baseado em [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/).
 Versões seguem [SemVer](https://semver.org/lang/pt-BR/): `MAIOR.MENOR.CORREÇÃO`.
 
+## [5.4.0] — 2026-12-05
+
+### Adicionado
+- Leitura de arquivos `.sql` com regras para o Supabase: SG023 (tabela sem
+  RLS; o `enable row level security` pode estar em outra migração), SG024
+  (RLS desligado), SG025 (policy `using (true)` aberta), SG026 (função
+  `security definer` sem `search_path`) e SG027 (`grant` de escrita para
+  `anon`/`public`). Entende comentários, textos e o corpo `$$...$$` das
+  funções. `-- gate: ignore` funciona em SQL.
+- Arquivos que o `.gitignore` ignora não reprovam mais (em qualquer scanner);
+  o relatório mostra quantos ficaram de fora. `--no-gitignore` /
+  `gitignore = false` desligam.
+
+### Corrigido
+- SG010 não acusa mais `tojson | safe` (o `tojson` já escapa o conteúdo).
+- `host='0.0.0.0'` apontado pelo bandit e pelo semgrep vira um item só.
+
+Encontrados testando um app Flask + Supabase real: 8 tabelas sem RLS que a
+5.3 não via, 1 falso alarme do SG010 e 5 achados repetidos de uma pasta de
+backup ignorada pelo git.
+
 ## [5.3.0] — 2026-12-05
 
 ### Adicionado
