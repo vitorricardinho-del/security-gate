@@ -1,5 +1,7 @@
 # Security Gate 🔒
 
+[![testes](https://github.com/vitorricardinho-del/security-gate/actions/workflows/tests.yml/badge.svg)](https://github.com/vitorricardinho-del/security-gate/actions/workflows/tests.yml)
+
 Portão de segurança para código. Roda várias ferramentas de teste de
 segurança sobre um projeto, junta os resultados e decide: **PASSOU** ou
 **REPROVOU**.
