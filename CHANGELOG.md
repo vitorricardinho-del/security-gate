@@ -3,6 +3,24 @@
 Formato baseado em [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/).
 Versões seguem [SemVer](https://semver.org/lang/pt-BR/): `MAIOR.MENOR.CORREÇÃO`.
 
+## [5.9.0] — 2026-12-06
+
+### Adicionado
+- Regras de infraestrutura (Dockerfile, docker-compose, GitHub Actions):
+  - SG042 container roda como root (sem `USER` no último estágio);
+  - SG043 segredo fixo em `ENV`/`ARG` (HIGH) ou no compose (MEDIUM);
+  - SG044 `curl | sh` no `RUN` ou no `run:` do workflow;
+  - SG045 imagem base sem versão ou `:latest`;
+  - SG046 compose com `privileged`, `docker.sock`, rede/pid do host, `SYS_ADMIN`;
+  - SG047 `pull_request_target` com checkout do código da PR;
+  - SG048 injeção de comando: contexto de PR/issue dentro de `run:`/`script:`;
+  - SG049 action de terceiro sem hash de commit;
+  - SG050 `permissions: write-all`.
+- Lê `Dockerfile`, `Dockerfile.*`, `*.dockerfile` e `Containerfile`.
+- Categorias de agrupamento `container-root`, `gha-pr-target`,
+  `gha-injection` e `unpinned-action`.
+- Auto-teste passo 26 (infraestrutura).
+
 ## [5.8.0] — 2026-12-06
 
 ### Adicionado

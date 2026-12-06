@@ -75,7 +75,7 @@ from pathlib import Path
 from collections.abc import Callable
 from urllib.parse import quote
 
-__version__ = "5.8.0"
+__version__ = "5.9.0"
 
 # --------------------------------------------------------------------------- #
 # Saída em UTF-8 (evita erro de símbolos no terminal do Windows)
@@ -364,7 +364,8 @@ FRONT_EXT = JS_EXT | {".html", ".htm"}
 TEMPLATE_EXT = {".html", ".htm", ".jinja", ".jinja2", ".j2"}
 SQL_EXT = {".sql"}
 TEXT_EXT = PY_EXT | FRONT_EXT | TEMPLATE_EXT | SQL_EXT | {".json", ".yaml", ".yml", ".toml",
-                                                ".cfg", ".ini", ".txt", ".md"}
+                                                ".cfg", ".ini", ".txt", ".md",
+                                                ".dockerfile"}
 MAX_FILE_BYTES = 1_000_000
 
 # texto fixo em JS: '...', "..." ou `...` sem ${...} (não é XSS)
@@ -636,6 +637,15 @@ RULE_INFO.update({
     "SG030": ("LOW", "App Flask sem cabeçalhos de segurança (CSP / X-Frame-Options)"),
     "SG036": ("MEDIUM", "Recebe postMessage sem conferir de qual site veio (event.origin)"),
     "SG038": ("MEDIUM", "Script de CDN sem integrity (SRI)"),
+    "SG042": ("MEDIUM", "Container roda como root (Dockerfile sem USER)"),
+    "SG043": ("HIGH", "Segredo fixo no Dockerfile (ENV/ARG) ou no docker-compose"),
+    "SG044": ("MEDIUM", "Baixa script da internet e executa direto (curl | sh)"),
+    "SG045": ("LOW", "Imagem base do Dockerfile sem versão fixa (:latest)"),
+    "SG046": ("HIGH", "Container com acesso ao hospedeiro (privileged, docker.sock, host)"),
+    "SG047": ("HIGH", "GitHub Actions: pull_request_target com checkout do código da PR"),
+    "SG048": ("HIGH", "GitHub Actions: texto de PR/issue dentro de run: (injeção de comando)"),
+    "SG049": ("MEDIUM", "GitHub Actions: action de terceiro sem hash de commit"),
+    "SG050": ("MEDIUM", "GitHub Actions: permissions: write-all"),
 })
 
 # Ouvinte de mensagens entre janelas (iframe/popup). 'self.addEventListener' é de Worker.
@@ -686,6 +696,184 @@ def _check_front_file(texto: str, rel: str, ext: str) -> list[Finding]:
                     "ou sirva o arquivo do seu próprio servidor.",
             ))
     return achados
+
+
+# --- Infraestrutura: Dockerfile, docker-compose e GitHub Actions ------------- #
+def _tipo_infra(rel: str, nome: str) -> str:
+    n = nome.lower()
+    if n in ("dockerfile", "containerfile") or n.startswith("dockerfile.") or n.endswith(
+            ".dockerfile"):
+        return "docker"
+    if re.fullmatch(r"(docker-)?compose[\w.-]*\.ya?ml", n):
+        return "compose"
+    if re.search(r"(^|/)\.github/workflows/[^/]+\.ya?ml$", _posix(rel)):
+        return "workflow"
+    return ""
+
+
+SEGREDO_NOME = r"\w*(SECRET|PASSWORD|PASSWD|TOKEN|API_?KEY|PRIVATE_KEY|ACCESS_KEY)\w*"
+CURL_PIPE_SH_RE = re.compile(r"\b(curl|wget)\b[^|\n]*\|\s*(sudo\s+)?(ba|z|da)?sh\b")
+# Contextos do GitHub que quem abre a PR/issue controla (título, corpo, nome do branch...)
+GHA_NAO_CONFIAVEL_RE = re.compile(
+    r"\$\{\{[^}]*\bgithub\.(head_ref|event\.(issue|pull_request|comment|review|review_comment"
+    r"|discussion|discussion_comment|head_commit|commits|workflow_run|pages)\b[^}]*"
+    r"(title|body|message|name|ref|label|email|branch))")
+
+
+def _achado(regra: str, sev: str, msg: str, rel: str, n: int, fix: str) -> Finding:
+    return Finding(tool="custom", severity=sev, rule=regra, message=msg, file=rel, line=n,
+                   fix=fix)
+
+
+def _docker_instrucoes(texto: str) -> list[tuple[int, str, str]]:
+    """(linha, INSTRUÇÃO, argumentos), juntando linhas que terminam com \\."""
+    saida: list[tuple[int, str, str]] = []
+    atual, inicio = "", 0
+    for n, linha in enumerate(texto.splitlines(), 1):
+        s = linha.strip()
+        if not atual and (not s or s.startswith("#")):
+            continue
+        if not atual:
+            inicio = n
+        if s.endswith("\\"):
+            atual += s[:-1] + " "
+            continue
+        atual += s
+        partes = atual.split(None, 1)
+        saida.append((inicio, partes[0].upper(), partes[1] if len(partes) > 1 else ""))
+        atual = ""
+    return saida
+
+
+def _check_dockerfile(texto: str, rel: str) -> list[Finding]:
+    achados: list[Finding] = []
+    estagios: set[str] = set()
+    ultimo_from, usuario = 0, ""
+    for n, instr, args in _docker_instrucoes(texto):
+        if instr == "FROM":
+            ultimo_from, usuario = n, ""
+            m = re.match(r"(--\S+\s+)*(\S+)(\s+as\s+(\S+))?", args, re.I)
+            imagem = m.group(2) if m else ""
+            if m and m.group(4):
+                estagios.add(m.group(4).lower())
+            sem_tag = ":" not in imagem.rsplit("/", 1)[-1] and "@" not in imagem
+            if (imagem.lower() not in estagios | {"scratch"} and "$" not in imagem
+                    and (sem_tag or imagem.endswith(":latest"))
+                    and "SG045" not in _CUSTOM_DISABLED):
+                achados.append(_achado(
+                    "SG045", "LOW", f"Imagem base sem versão fixa ({imagem}): cada build pode "
+                    "trazer uma imagem diferente", rel, n,
+                    "Fixe a versão: FROM python:3.12-slim (ou pelo digest @sha256:...)."))
+        elif instr == "USER":
+            usuario = args.split()[0] if args.split() else ""
+        elif instr in ("ENV", "ARG") and "SG043" not in _CUSTOM_DISABLED:
+            m = re.search(r"(?i)\b(" + SEGREDO_NOME + r")\s*[= ]\s*(?![\"']?\$)(?!(\"\"|'')(\s|$))\S",
+                          args)
+            if m:
+                achados.append(_achado(
+                    "SG043", "HIGH", f"Segredo fixo no Dockerfile ({instr} {m.group(1)}): fica "
+                    "gravado na imagem e qualquer um com a imagem lê", rel, n,
+                    "Passe na hora de rodar (docker run -e / secrets do serviço) ou no build "
+                    "com RUN --mount=type=secret."))
+        elif instr == "RUN" and CURL_PIPE_SH_RE.search(args) and "SG044" not in _CUSTOM_DISABLED:
+            achados.append(_achado(
+                "SG044", "MEDIUM", "Baixa um script da internet e executa direto (curl | sh)",
+                rel, n, "Baixe o arquivo, confira o hash (sha256sum -c) e só depois execute; "
+                "ou use o pacote oficial da distribuição."))
+    if (ultimo_from and usuario.split(":")[0] in ("", "root", "0")
+            and "SG042" not in _CUSTOM_DISABLED
+            and not re.search(r"nonroot", texto, re.I)):
+        achados.append(_achado(
+            "SG042", "MEDIUM", "Container roda como root (falta USER no Dockerfile): uma falha no "
+            "app vira controle total do container", rel, ultimo_from,
+            "Crie um usuário e troque: RUN useradd -m app  e depois  USER app."))
+    return achados
+
+
+def _check_compose(texto: str, rel: str) -> list[Finding]:
+    achados: list[Finding] = []
+    perigosos = re.compile(r"^\s*privileged:\s*true\b|/var/run/docker\.sock"
+                           r"|^\s*(network_mode|pid):\s*[\"']?host\b"
+                           r"|^\s*-\s*[\"']?(SYS_ADMIN|ALL)[\"']?\s*$", re.I)
+    segredo = re.compile(r"(?i)^\s*-?\s*[\"']?(" + SEGREDO_NOME + r")[\"']?\s*[:=]\s*"
+                         r"(?![\"']?\$\{?)[\"']?[^\s\"'#]")
+    for n, linha in enumerate(texto.splitlines(), 1):
+        if linha.lstrip().startswith("#"):
+            continue
+        if perigosos.search(linha) and "SG046" not in _CUSTOM_DISABLED:
+            achados.append(_achado(
+                "SG046", "HIGH", "Container com acesso ao computador hospedeiro (privileged, "
+                "docker.sock, rede/pid do host ou SYS_ADMIN): fugir do container fica fácil",
+                rel, n, "Tire essa opção; se precisar de uma permissão, dê só a capability "
+                "específica (cap_add: [NET_BIND_SERVICE])."))
+        m = segredo.search(linha)
+        if m and "SG043" not in _CUSTOM_DISABLED:
+            achados.append(_achado(
+                "SG043", "MEDIUM", f"Senha/segredo fixo no docker-compose ({m.group(1)})",
+                rel, n, "Use variável: SENHA: ${SENHA} e deixe o valor no .env (fora do git)."))
+    return achados
+
+
+def _check_workflow(texto: str, rel: str) -> list[Finding]:
+    achados: list[Finding] = []
+    linhas = texto.splitlines()
+    prt = next((n for n, x in enumerate(linhas, 1)
+                if re.search(r"^\s*-?\s*pull_request_target\b", x)), 0)
+    if prt and "SG047" not in _CUSTOM_DISABLED and re.search(
+            r"ref:\s*\$\{\{\s*github\.(event\.pull_request\.head\.(sha|ref)|head_ref)", texto):
+        achados.append(_achado(
+            "SG047", "HIGH", "pull_request_target + checkout do código da PR: o código de "
+            "qualquer pessoa roda com os segredos e permissão de escrita do repositório",
+            rel, prt, "Use o evento pull_request (sem segredos) ou não faça checkout do "
+            "código da PR nesse workflow."))
+    bloco = -1  # indentação da chave run:/script: de um bloco | ou >
+    for n, linha in enumerate(linhas, 1):
+        s = linha.strip()
+        indent = len(linha) - len(linha.lstrip())
+        if bloco >= 0 and s and indent <= bloco:
+            bloco = -1
+        m = re.match(r"^(\s*)(-\s+)?(run|script):\s*(.*)$", linha)
+        dentro = bloco >= 0
+        if m:
+            bloco = len(m.group(1)) + len(m.group(2) or "") if m.group(4)[:1] in ("|", ">") else -1
+            dentro = True
+        if dentro and GHA_NAO_CONFIAVEL_RE.search(linha) and "SG048" not in _CUSTOM_DISABLED:
+            achados.append(_achado(
+                "SG048", "HIGH", "Texto que vem de PR/issue (título, corpo, branch) dentro de "
+                "run: (injeção de comando no GitHub Actions)", rel, n,
+                "Passe por variável de ambiente: env: TITULO: ${{ github.event.issue.title }} "
+                "e use \"$TITULO\" no script."))
+        u = re.search(r"\buses:\s*[\"']?([\w.-]+)/([^@\s\"']+)@([^\s\"'#]+)", linha)
+        if (u and u.group(1).lower() not in ("actions", "github")
+                and not re.fullmatch(r"[0-9a-f]{40}", u.group(3))
+                and not s.startswith("#") and "SG049" not in _CUSTOM_DISABLED):
+            achados.append(_achado(
+                "SG049", "MEDIUM", f"Action de terceiro presa por etiqueta, não por commit "
+                f"({u.group(1)}/{u.group(2)}@{u.group(3)}): se a conta do autor for invadida, "
+                "a etiqueta passa a apontar para código malicioso", rel, n,
+                "Use o hash do commit: uses: dono/action@<sha de 40 letras>  # v1.2.3 "
+                "(o Dependabot atualiza)."))
+        if (re.search(r"^\s*permissions:\s*write-all\b", linha)
+                and "SG050" not in _CUSTOM_DISABLED):
+            achados.append(_achado(
+                "SG050", "MEDIUM", "Workflow com permissions: write-all (o token pode alterar "
+                "tudo no repositório)", rel, n,
+                "Dê só o necessário: permissions: { contents: read } e libere o resto por job."))
+        if CURL_PIPE_SH_RE.search(linha) and dentro and "SG044" not in _CUSTOM_DISABLED:
+            achados.append(_achado(
+                "SG044", "MEDIUM", "Baixa um script da internet e executa direto (curl | sh)",
+                rel, n, "Baixe o arquivo, confira o hash (sha256sum -c) e só depois execute."))
+    return achados
+
+
+def _check_infra(tipo: str, texto: str, rel: str) -> list[Finding]:
+    if tipo == "docker":
+        return _check_dockerfile(texto, rel)
+    if tipo == "compose":
+        return _check_compose(texto, rel)
+    if tipo == "workflow":
+        return _check_workflow(texto, rel)
+    return []
 
 
 def _jwt_role(token: str) -> str:
@@ -750,7 +938,7 @@ def _eh_arquivo_de_teste(rel: str) -> bool:
             is not None)
 
 
-_REGRAS_DE_SEGREDO = {"SG002", "SG003", "SG011", "SG013", "SG014", "SG032"}
+_REGRAS_DE_SEGREDO = {"SG002", "SG003", "SG011", "SG013", "SG014", "SG032", "SG043"}
 
 
 def _eh_env(nome: str) -> bool:
@@ -765,7 +953,8 @@ def _iter_project_files(root: str, excludes: list[str]):
             if nome.startswith("security_gate"):
                 continue  # não escaneia o próprio gate (ele contém os padrões)
             p = Path(dirpath) / nome
-            if p.suffix.lower() not in TEXT_EXT and not _eh_env(nome):
+            if (p.suffix.lower() not in TEXT_EXT and not _eh_env(nome)
+                    and _tipo_infra(nome, nome) != "docker"):
                 continue
             try:
                 if p.stat().st_size > MAX_FILE_BYTES:
@@ -779,7 +968,8 @@ def _iter_changed_files(ctx: ScanContext):
     pular = list(set(DEFAULT_EXCLUDES) | set(ctx.excludes))
     for rel in ctx.changed or []:
         p = Path(ctx.root) / rel
-        if ((p.suffix.lower() not in TEXT_EXT and not _eh_env(p.name))
+        if ((p.suffix.lower() not in TEXT_EXT and not _eh_env(p.name)
+             and _tipo_infra(rel, p.name) != "docker")
                 or p.name.startswith("security_gate")
                 or _in_excluded(rel, pular) or not p.is_file()):
             continue
@@ -1318,6 +1508,9 @@ def run_custom(ctx: ScanContext) -> list[Finding]:
         lines = texto.splitlines()
         if env:
             ext = ".env"
+        infra = _tipo_infra(rel, p.name)
+        if infra == "docker":
+            ext = ".dockerfile"
         codigo = _py_sem_comentarios(texto) if ext in PY_EXT else None
         if ext in SQL_EXT:
             sqls.append((rel, texto))
@@ -1364,6 +1557,8 @@ def run_custom(ctx: ScanContext) -> list[Finding]:
 
         if ext in FRONT_EXT | TEMPLATE_EXT and not minificado:
             findings.extend(_check_front_file(texto, rel, ext))
+        if infra:
+            findings.extend(_check_infra(infra, texto, rel))
         if ext in PY_EXT and "SG015" not in _CUSTOM_DISABLED:
             findings.extend(_check_admin_routes(codigo, rel))
         if ext in PY_EXT and "SG001" not in _CUSTOM_DISABLED:
@@ -1840,10 +2035,15 @@ ISSUE_CATEGORIES = [
     ("postmessage", re.compile(r"(?i)postMessage|event\.origin|\bSG03[67]\b")),
     ("sri", re.compile(r"(?i)\bintegrity\b|subresource|\bSG038\b")),
     ("csrf", re.compile(r"(?i)\bcsrf\b|\bSG028\b")),
+    ("container-root", re.compile(r"(?i)missing-user|last-user-is-root|\bSG042\b")),
+    ("gha-pr-target", re.compile(r"(?i)pull.request.target|\bSG047\b")),
+    ("gha-injection", re.compile(r"(?i)run-shell-injection|github-script-injection"
+                                 r"|\bSG048\b")),
+    ("unpinned-action", re.compile(r"(?i)third-party-action-not-pinned|\bSG049\b")),
     ("bind-all", re.compile(r"(?i)binding to all interfaces|0\.0\.0\.0|bad.host|\bB104\b")),
     ("path-traversal", re.compile(r"(?i)path.?traversal|secure_filename|\bSG02[12]\b")),
     ("hardcoded-secret", re.compile(r"(?i)secret|password|api.?key|private.?key|\bjwt\b|token"
-                                    r"|\bB10[5-7]\b|\bSG00[23]\b|\bSG01[13]\b")),
+                                    r"|\bB10[5-7]\b|\bSG00[23]\b|\bSG01[13]\b|\bSG043\b")),
 ]
 
 
@@ -3315,6 +3515,20 @@ def _self_test_body() -> int:
         achados = sorted((f.rule, f.file, f.line) for f in run_custom(ScanContext(root=str(t))))
         assert achados == [("SG033", "app.js", 2), ("SG038", "base.html", 1)], achados
         ok("25: front-end: innerHTML com dado, script de CDN sem SRI; .min.js não gera ruído")
+
+    # --- infraestrutura: Dockerfile e GitHub Actions ---------------------- #
+    with tempfile.TemporaryDirectory() as tmp:
+        t = Path(tmp)
+        (t / "Dockerfile").write_text("FROM python:3.12-slim\nENV API_KEY=abc123\n",
+                                      encoding="utf-8")
+        wf = t / ".github" / "workflows"
+        wf.mkdir(parents=True)
+        (wf / "ci.yml").write_text("jobs:\n  t:\n    steps:\n"
+                                   "      - run: echo ${{ github.event.issue.title }}\n",
+                                   encoding="utf-8")
+        achados = sorted((f.rule, f.line) for f in run_custom(ScanContext(root=str(t))))
+        assert achados == [("SG042", 1), ("SG043", 2), ("SG048", 4)], achados
+        ok("26: infra: container como root, segredo no ENV, injeção no GitHub Actions")
 
     print(f"\n{C.GREEN}Todos os testes passaram.{C.END}")
     return 0

@@ -284,7 +284,7 @@ esta pasta estiver publicada no GitHub, num projeto seu crie o arquivo
 ```yaml
 repos:
   - repo: https://github.com/vitorricardinho-del/security-gate
-    rev: v5.8.0
+    rev: v5.9.0
     hooks:
       - id: security-gate
 ```
@@ -408,6 +408,27 @@ outro arquivo, e o gate procura em todos (até no modo `--changed`).
 | SG030 | app sem **cabeçalhos de segurança** (CSP / `X-Frame-Options`). É `LOW`: avisa, mas não reprova. Vale `flask-talisman`, `after_request` ou `<meta>` de CSP no template. |
 
 Arquivos de teste (`tests/`, `test_*.py`) não entram nessas regras.
+
+### Novidades da v5.9: Docker e GitHub Actions
+
+**Nove regras novas para a infraestrutura do projeto.** Lê `Dockerfile`
+(também `Dockerfile.prod`, `*.dockerfile`, `Containerfile`),
+`docker-compose*.yml` / `compose*.yaml` e `.github/workflows/*.yml`:
+
+| Regra | Gravidade | O que pega |
+|---|---|---|
+| SG042 | MEDIUM | **container como root**: Dockerfile sem `USER` (ou com `USER root`) no último estágio |
+| SG043 | HIGH | **segredo fixo** em `ENV`/`ARG` do Dockerfile (fica gravado na imagem). No docker-compose, senha fixa vira MEDIUM; `${VARIAVEL}` não conta. |
+| SG044 | MEDIUM | `curl ... \| sh` (baixa e executa script sem conferir) no Dockerfile ou no workflow |
+| SG045 | LOW | imagem base sem versão (`FROM python` ou `:latest`) |
+| SG046 | HIGH | compose com `privileged: true`, `docker.sock`, `network_mode: host`, `pid: host` ou `SYS_ADMIN` |
+| SG047 | HIGH | `pull_request_target` + checkout do código da PR (o código de qualquer um roda com os segredos do repositório) |
+| SG048 | HIGH | **injeção de comando no Actions**: `${{ github.event.issue.title }}`, `github.head_ref` etc. dentro de `run:` ou `script:` |
+| SG049 | MEDIUM | action de terceiro presa por etiqueta (`@v3`) e não pelo hash do commit. `actions/*` e `github/*` não contam. |
+| SG050 | MEDIUM | `permissions: write-all` |
+
+Testado em projetos reais: pegou um container rodando como root e
+actions de terceiros sem hash, sem alarme falso.
 
 ### Novidades da v5.8: front-end
 
@@ -533,6 +554,15 @@ linhas comentadas e o próprio `security_gate.py`.
 | SG039 | MEDIUM | open redirect no front-end (`?next=`, `?redirect=`) |
 | SG040 | LOW | requisição `http://` / `ws://` sem criptografia |
 | SG041 | LOW | source maps públicos no build de produção |
+| SG042 | MEDIUM | container roda como root (Dockerfile sem `USER`) |
+| SG043 | HIGH | segredo fixo no Dockerfile (`ENV`/`ARG`) ou no docker-compose |
+| SG044 | MEDIUM | `curl \| sh`: baixa script e executa sem conferir |
+| SG045 | LOW | imagem base sem versão fixa (`:latest`) |
+| SG046 | HIGH | container com acesso ao hospedeiro (`privileged`, `docker.sock`, `host`) |
+| SG047 | HIGH | GitHub Actions: `pull_request_target` com checkout do código da PR |
+| SG048 | HIGH | GitHub Actions: texto de PR/issue dentro de `run:` (injeção de comando) |
+| SG049 | MEDIUM | GitHub Actions: action de terceiro sem hash de commit |
+| SG050 | MEDIUM | GitHub Actions: `permissions: write-all` |
 
 O SG001 também pega `app.run(` quebrado em várias linhas, e o SG004 também pega
 SQL montado numa variável antes do `execute()`.
