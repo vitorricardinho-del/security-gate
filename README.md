@@ -1,6 +1,7 @@
 # Security Gate 🔒
 
 [![testes](https://github.com/vitorricardinho-del/security-gate/actions/workflows/tests.yml/badge.svg)](https://github.com/vitorricardinho-del/security-gate/actions/workflows/tests.yml)
+[![PyPI](https://img.shields.io/pypi/v/security-gate)](https://pypi.org/project/security-gate/)
 
 Portão de segurança para código. Roda várias ferramentas de teste de
 segurança sobre um projeto, junta os resultados e decide: **PASSOU** ou
@@ -13,6 +14,31 @@ parar um pipeline ou um loop de correção com IA). Se passar, sai com **0**.
 
 > É uma triagem forte de segurança — pega falhas conhecidas. Não é uma garantia
 > absoluta; continue revisando o que importa.
+
+## Instalação rápida
+
+```bash
+pip install security-gate              # só o gate (regras próprias)
+pip install "security-gate[scanners]"  # + bandit, pip-audit e semgrep
+```
+
+Depois, em qualquer projeto:
+
+```bash
+security-gate .
+```
+
+**Recomendado:** instale num ambiente separado, para os scanners não trocarem
+versões de pacotes que outros programas seus usam. O jeito mais simples é o
+`pipx`, que cria esse ambiente sozinho e deixa o comando disponível em
+qualquer pasta:
+
+```bash
+pip install pipx
+pipx install "security-gate[scanners]"
+```
+
+O gitleaks e o osv-scanner não vêm pelo pip: veja a seção 1.
 
 ---
 
@@ -221,8 +247,6 @@ Depois é só fazer commit e push. A cada execução o GitHub:
 
 No `security_gate.toml` também dá para deixar fixo:
 `report_html = "relatorio_seguranca.html"` e `sarif = "security_gate.sarif"`.
-
-A v4 ficou guardada em `security_gate_v4_backup.py`.
 
 ### Novidades da v5.1: projeto profissional
 

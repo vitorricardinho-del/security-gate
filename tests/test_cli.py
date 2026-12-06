@@ -100,7 +100,7 @@ def test_init_ci(cli, projeto):
     yaml = pytest.importorskip("yaml")
     passos = yaml.safe_load(wf.read_text(encoding="utf-8"))["jobs"]["security-gate"]["steps"]
     usos = [p.get("uses", "") for p in passos]
-    assert "github/codeql-action/upload-sarif@v4" in usos and "actions/checkout@v6" in usos
+    assert "github/codeql-action/upload-sarif@v4" in usos and "actions/checkout@v7" in usos
 
 
 def test_changed_fora_de_repositorio(cli, ruim):

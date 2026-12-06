@@ -3,6 +3,15 @@
 Formato baseado em [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/).
 Versões seguem [SemVer](https://semver.org/lang/pt-BR/): `MAIOR.MENOR.CORREÇÃO`.
 
+## [Não lançado]
+
+### Alterado
+- README: instalação pelo PyPI (`pip install security-gate`), selo do PyPI
+  e recomendação de usar `pipx` (ambiente separado para os scanners).
+- Ações do GitHub atualizadas (checkout v7, setup-python v7,
+  upload-artifact v7, download-artifact v8), inclusive no workflow que o
+  `--init-ci` cria. Tira o aviso de Node.js 20 obsoleto.
+
 ## [5.7.0] — 2026-12-06
 
 ### Adicionado

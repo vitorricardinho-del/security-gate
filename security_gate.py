@@ -2625,10 +2625,10 @@ jobs:
     timeout-minutes: 30
     steps:
       - name: Baixar o código
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Preparar Python
-        uses: actions/setup-python@v6
+        uses: actions/setup-python@v7
         with:
           python-version: "3.12"
 
