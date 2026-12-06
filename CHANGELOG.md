@@ -3,9 +3,29 @@
 Formato baseado em [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/).
 Versões seguem [SemVer](https://semver.org/lang/pt-BR/): `MAIOR.MENOR.CORREÇÃO`.
 
-## [Não lançado]
+## [5.8.0] — 2026-12-06
+
+### Adicionado
+- Regras de front-end (JS/TS/React/Vue/Svelte/Angular e `<script>` em `.html`):
+  - SG033 XSS (`innerHTML`, `insertAdjacentHTML`, `document.write`,
+    `$(...).html()`, `dangerouslySetInnerHTML`, `v-html`, `{@html}`,
+    `bypassSecurityTrust*`), ignorando texto fixo e `DOMPurify.sanitize`;
+  - SG034 `eval` / `new Function` / `setTimeout('texto')`;
+  - SG035 token ou senha no `localStorage` / `sessionStorage`;
+  - SG036 ouvinte de `message` sem conferir `event.origin`;
+  - SG037 `postMessage(..., '*')`;
+  - SG038 script de CDN sem `integrity` (SRI);
+  - SG039 open redirect no navegador;
+  - SG040 `fetch`/`axios`/`WebSocket` com `http://` ou `ws://`;
+  - SG041 source maps públicos (`productionBrowserSourceMaps`, `sourcemap: true`).
+- Categorias de agrupamento `xss`, `postmessage`, `sri` e `token-storage`.
+- Lê também `.cjs`, `.svelte` e `.astro`.
+- Auto-teste passo 25 (front-end).
 
 ### Alterado
+- Pastas de build de front-end (`.next`, `.nuxt`, `.svelte-kit`, `.output`,
+  `.vercel`, `.turbo`, `coverage`) entram na lista padrão de exclusão.
+- Arquivos `.min.js` só passam pelas regras de segredo vazado.
 - README: instalação pelo PyPI (`pip install security-gate`), selo do PyPI
   e recomendação de usar `pipx` (ambiente separado para os scanners).
 - Ações do GitHub atualizadas (checkout v7, setup-python v7,

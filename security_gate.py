@@ -75,7 +75,7 @@ from pathlib import Path
 from collections.abc import Callable
 from urllib.parse import quote
 
-__version__ = "5.7.0"
+__version__ = "5.8.0"
 
 # --------------------------------------------------------------------------- #
 # Saída em UTF-8 (evita erro de símbolos no terminal do Windows)
@@ -97,7 +97,10 @@ DEFAULT_TIMEOUT = 300  # segundos por scanner
 # ou exclude = true no security_gate.toml. As regras próprias (custom)
 # SEMPRE ignoram essas pastas, para não escanear bibliotecas de terceiros.
 DEFAULT_EXCLUDES = ["venv", ".venv", "env", "node_modules", ".git",
-                    "__pycache__", "build", "dist", ".mypy_cache", ".pytest_cache"]
+                    "__pycache__", "build", "dist", ".mypy_cache", ".pytest_cache",
+                    # saída de build dos frameworks de front-end (código gerado)
+                    ".next", ".nuxt", ".svelte-kit", ".output", ".vercel", ".turbo",
+                    "coverage"]
 
 # Arquivos de dependências (no modo --changed, os scanners de dependência
 # só rodam se algum destes mudou)
@@ -356,12 +359,16 @@ class LineCache:
 # REGRAS PRÓPRIAS (scanner "custom") — Flask / Supabase / front-end
 # =========================================================================== #
 PY_EXT = {".py"}
-FRONT_EXT = {".js", ".mjs", ".ts", ".jsx", ".tsx", ".vue", ".html", ".htm"}
+JS_EXT = {".js", ".mjs", ".cjs", ".ts", ".jsx", ".tsx", ".vue", ".svelte", ".astro"}
+FRONT_EXT = JS_EXT | {".html", ".htm"}
 TEMPLATE_EXT = {".html", ".htm", ".jinja", ".jinja2", ".j2"}
 SQL_EXT = {".sql"}
 TEXT_EXT = PY_EXT | FRONT_EXT | TEMPLATE_EXT | SQL_EXT | {".json", ".yaml", ".yml", ".toml",
                                                 ".cfg", ".ini", ".txt", ".md"}
 MAX_FILE_BYTES = 1_000_000
+
+# texto fixo em JS: '...', "..." ou `...` sem ${...} (não é XSS)
+_JS_TEXTO_FIXO = r"""('[^'\n]*'|"[^"\n]*"|`[^`$]*`)"""
 
 LINE_RULES = [
     {
@@ -519,6 +526,86 @@ LINE_RULES = [
         "fix": "Tire o prefixo público: o segredo só pode ser lido no servidor (API route, "
                "server action, Edge Function). No navegador use só a chave anon.",
     },
+    # --- front-end (JS/TS/React/Vue/Svelte/Angular) -------------------------- #
+    {
+        "id": "SG033", "sev": "MEDIUM", "ext": FRONT_EXT,
+        # texto fixo ('' ou "<b>ok</b>") não é XSS; variável ou `${...}` é
+        "re": re.compile(r"dangerouslySetInnerHTML\s*=\s*\{\{\s*__html\s*:"
+                         r"(?!\s*" + _JS_TEXTO_FIXO + r"\s*\})"
+                         r"|\.(inner|outer)HTML\s*\+?=(?!=)"
+                         r"(?!\s*" + _JS_TEXTO_FIXO + r"\s*([;,)}]|$))"
+                         r"|\binsertAdjacentHTML\(\s*['\"]\w+['\"]\s*,"
+                         r"(?!\s*" + _JS_TEXTO_FIXO + r"\s*\))"
+                         r"|\bdocument\.write(ln)?\("
+                         r"|\$\([^)]*\)\.html\((?!\s*[)'\"])"
+                         r"|\bv-html\s*=|\{@html\s|\bset:html\s*="
+                         r"|\bbypassSecurityTrust(Html|Script|Url|ResourceUrl|Style)\("),
+        "unless": re.compile(r"(?i)DOMPurify|sanitize|purify|\bxss\("),
+        "msg": "HTML montado com dado dinâmico e inserido na página sem limpar (risco de XSS)",
+        "fix": "Mostre texto com textContent / {variavel} (o React e o Vue já escapam). Se "
+               "precisar mesmo de HTML, limpe antes: DOMPurify.sanitize(html).",
+    },
+    {
+        "id": "SG034", "sev": "HIGH", "ext": FRONT_EXT,
+        "re": re.compile(r"(?<![.\w$])eval\s*\(|\bnew\s+Function\s*\("
+                         r"|\bset(Timeout|Interval)\(\s*['\"`]"),
+        "msg": "eval / new Function / setTimeout com texto no front-end (executa código "
+               "montado como texto; se tiver dado do usuário, vira XSS)",
+        "fix": "Para dados use JSON.parse(); no setTimeout passe uma função: "
+               "setTimeout(() => fazer(), 1000).",
+    },
+    {
+        "id": "SG035", "sev": "MEDIUM", "ext": FRONT_EXT,
+        "re": re.compile(r"(?i)\b(local|session)Storage\s*\.\s*setItem\(\s*['\"`][\w.:-]*"
+                         r"(token|jwt|senha|password|passwd|secret|api_?key|refresh)"
+                         r"|\b(local|session)Storage\s*(\.\s*|\[\s*['\"`])[\w.:-]*"
+                         r"(token|jwt|senha|password|secret|api_?key)[\w.:-]*['\"`]?\s*\]?\s*=(?!=)"),
+        "msg": "Token/senha guardado no localStorage (qualquer XSS na página consegue ler e "
+               "roubar a sessão)",
+        "fix": "Prefira cookie HttpOnly + Secure + SameSite feito pelo servidor. Se usar o "
+               "cliente do Supabase, deixe ele cuidar da sessão e nunca guarde senha.",
+    },
+    {
+        "id": "SG037", "sev": "MEDIUM", "ext": FRONT_EXT,
+        "re": re.compile(r"\.postMessage\([^)]*,\s*['\"]\*['\"]"),
+        "msg": "postMessage com destino '*' (qualquer site que abrir ou embutir sua página "
+               "recebe a mensagem)",
+        "fix": "Diga o site de destino: janela.postMessage(dados, 'https://seu-dominio.com').",
+    },
+    {
+        "id": "SG039", "sev": "MEDIUM", "ext": FRONT_EXT,
+        "re": re.compile(r"(\blocation(\.href)?\s*=(?!=)|\blocation\.(assign|replace)\("
+                         r"|\bwindow\.open\(|\brouter\.(push|replace)\(|\bnavigate\()"
+                         r"[^;]*?(\bURLSearchParams\b|\bsearchParams\b|\blocation\.(search|hash)\b"
+                         r"|\.get\(\s*['\"](next|redirect\w*|return\w*|url|callback\w*|dest\w*"
+                         r"|goto|continue|to)['\"]"
+                         r"|\b(query|params)\.(next|redirect\w*|return\w*|url|callback\w*|dest\w*"
+                         r"|goto|continue|to)\b)"),
+        "unless": re.compile(r"\b(const|let|var)\s+location\b"),
+        "msg": "Redireciona para endereço que veio da URL (?next=, ?redirect=): open redirect, "
+               "usado em phishing",
+        "fix": "Só aceite caminhos internos: confira que começa com '/' e não com '//' "
+               "(ou compare com uma lista de destinos permitidos).",
+    },
+    {
+        "id": "SG040", "sev": "LOW", "ext": FRONT_EXT,
+        "re": re.compile(r"\b(fetch|axios(\.\w+)?|\$\.(get|post|ajax|getJSON)"
+                         r"|new\s+(WebSocket|EventSource))\(\s*['\"`](http|ws)://"
+                         r"(?!localhost|127\.|0\.0\.0\.0|\[::1\]|10\.|192\.168\."
+                         r"|[\w.-]+\.(local|localhost|test)[:/'\"`])"),
+        "msg": "Requisição sem criptografia (http:// ou ws://) a partir do front-end",
+        "fix": "Use https:// e wss://. O navegador bloqueia http:// em página https, e na rede "
+               "o conteúdo pode ser lido ou trocado.",
+    },
+    {
+        "id": "SG041", "sev": "LOW", "ext": JS_EXT,
+        "arquivo": re.compile(r"^(next|vite)\.config\.\w+$"),
+        "re": re.compile(r"\bproductionBrowserSourceMaps\s*:\s*true|\bsourcemap\s*:\s*true"),
+        "msg": "Source maps públicos no build de produção (qualquer um vê o código-fonte "
+               "original do front-end)",
+        "fix": "Desligue (false) ou use sourcemap: 'hidden' e mande os .map só para o "
+               "serviço de erros (Sentry etc.).",
+    },
     {
         "id": "SG022", "sev": "MEDIUM", "ext": PY_EXT,
         "re": re.compile(r"\.save\([^)]*\.filename\b"),
@@ -547,7 +634,58 @@ RULE_INFO.update({
     "SG028": ("MEDIUM", "Rotas POST com login por sessão e sem proteção CSRF"),
     "SG029": ("MEDIUM", "Rota de login sem limite de tentativas"),
     "SG030": ("LOW", "App Flask sem cabeçalhos de segurança (CSP / X-Frame-Options)"),
+    "SG036": ("MEDIUM", "Recebe postMessage sem conferir de qual site veio (event.origin)"),
+    "SG038": ("MEDIUM", "Script de CDN sem integrity (SRI)"),
 })
+
+# Ouvinte de mensagens entre janelas (iframe/popup). 'self.addEventListener' é de Worker.
+MSG_LISTENER_RE = re.compile(r"(?<![\w.$])(window\.)?addEventListener\(\s*['\"]message['\"]"
+                             r"|\bwindow\.onmessage\s*=")
+SCRIPT_TAG_RE = re.compile(r"<script\b[^>]*?\bsrc\s*=\s*[\"']?((?:https?:)?//([^/\"'\s>]+)"
+                           r"[^\"'\s>]*)[^>]*>", re.I | re.S)
+# Serviços que mudam o arquivo sozinhos e não aceitam integrity (documentado por eles)
+SRI_SEM_SUPORTE = re.compile(
+    r"(^|\.)(googletagmanager\.com|google-analytics\.com|google\.com|gstatic\.com"
+    r"|googleapis\.com|js\.stripe\.com|challenges\.cloudflare\.com|cloudflareinsights\.com"
+    r"|connect\.facebook\.net|hcaptcha\.com|recaptcha\.net|youtube\.com|clarity\.ms"
+    r"|plausible\.io|vercel-scripts\.com|sdk\.mercadopago\.com|paypal\.com|hotjar\.com)$", re.I)
+
+
+def _check_front_file(texto: str, rel: str, ext: str) -> list[Finding]:
+    """Regras de front-end que olham o arquivo todo (não cabem numa linha)."""
+    achados: list[Finding] = []
+    if ext in FRONT_EXT and "SG036" not in _CUSTOM_DISABLED:
+        # quem confere event.origin em algum lugar do arquivo está se protegendo
+        worker = re.search(r"\bself\.postMessage\(|\bimportScripts\(", texto)
+        if not worker and not re.search(r"\.origin\b", texto):
+            for n, linha in enumerate(texto.splitlines(), 1):
+                if MSG_LISTENER_RE.search(linha) and not _is_comment(linha, ext):
+                    achados.append(Finding(
+                        tool="custom", severity="MEDIUM", rule="SG036",
+                        message="Recebe postMessage sem conferir de qual site veio "
+                                "(qualquer site que abrir sua página pode mandar comandos)",
+                        file=rel, line=n,
+                        fix="No começo do ouvinte: if (event.origin !== "
+                            "'https://site-confiavel.com') return;",
+                    ))
+    if ext in FRONT_EXT | TEMPLATE_EXT and "SG038" not in _CUSTOM_DISABLED:
+        # comentário HTML vira linhas em branco (mantém a contagem de linhas)
+        sem_coment = re.sub(r"<!--.*?-->", lambda m: "\n" * m.group().count("\n"), texto,
+                            flags=re.S)
+        for m in SCRIPT_TAG_RE.finditer(sem_coment):
+            tag, url, host = m.group(0), m.group(1), m.group(2).split(":")[0]
+            if re.search(r"\bintegrity\s*=", tag, re.I) or SRI_SEM_SUPORTE.search(host):
+                continue
+            achados.append(Finding(
+                tool="custom", severity="MEDIUM", rule="SG038",
+                message=f"Script de CDN sem integrity (SRI): {url[:80]} (se o CDN for "
+                        "invadido, o script falso roda no seu site)",
+                file=rel, line=sem_coment.count("\n", 0, m.start()) + 1,
+                fix="Fixe a versão na URL e adicione integrity=\"sha384-...\" "
+                    "crossorigin=\"anonymous\" (o hash está no site do CDN, ex.: srihash.org), "
+                    "ou sirva o arquivo do seu próprio servidor.",
+            ))
+    return achados
 
 
 def _jwt_role(token: str) -> str:
@@ -565,7 +703,7 @@ def _is_comment(line: str, ext: str) -> bool:
     s = line.lstrip()
     if ext in PY_EXT:
         return s.startswith("#")
-    if ext in {".js", ".mjs", ".ts", ".jsx", ".tsx", ".vue"}:
+    if ext in JS_EXT:
         return s.startswith("//") or s.startswith("*") or s.startswith("/*")
     if ext in SQL_EXT:
         return s.startswith("--")
@@ -1187,8 +1325,12 @@ def run_custom(ctx: ScanContext) -> list[Finding]:
             pys.append((rel, "\n".join(codigo)))
         elif ext in TEMPLATE_EXT:
             templates.append(texto)
+        # .min.js é biblioteca/bundle: só procura segredo vazado (o resto é ruído)
+        minificado = ".min." in p.name.lower()
         regras = [r for r in LINE_RULES
                   if ext in r["ext"] and r["id"] not in _CUSTOM_DISABLED
+                  and (not minificado or r.get("segredo"))
+                  and not (r.get("arquivo") and not r["arquivo"].search(p.name))
                   and not (r.get("unless_file") and r["unless_file"].search(texto))]
 
         for n, linha in enumerate(lines, 1):
@@ -1220,6 +1362,8 @@ def run_custom(ctx: ScanContext) -> list[Finding]:
                                 "use só a chave anon com RLS ligado.",
                         ))
 
+        if ext in FRONT_EXT | TEMPLATE_EXT and not minificado:
+            findings.extend(_check_front_file(texto, rel, ext))
         if ext in PY_EXT and "SG015" not in _CUSTOM_DISABLED:
             findings.extend(_check_admin_routes(codigo, rel))
         if ext in PY_EXT and "SG001" not in _CUSTOM_DISABLED:
@@ -1685,11 +1829,16 @@ ISSUE_CATEGORIES = [
                         r"|\bSG00[56]\b")),
     ("shell-injection", re.compile(r"(?i)shell\s*=\s*True|subprocess|os\.system|command.injection"
                                    r"|\bB60[2-7]\b|\bSG016\b")),
-    ("code-eval", re.compile(r"(?i)\beval\b|\bexec\b|\bB307\b|\bB102\b|\bSG017\b")),
+    ("code-eval", re.compile(r"(?i)\beval\b|\bexec\b|\bB307\b|\bB102\b|\bSG017\b|\bSG034\b")),
     ("deserialization", re.compile(r"(?i)pickle|yaml\.load|unsafe.?load|\bB30[1-3]\b|\bB506\b"
                                    r"|\bSG018\b")),
     ("jwt-verify", re.compile(r"(?i)verify_signature|unverified.?jwt|jwt.?none|\bSG019\b")),
-    ("open-redirect", re.compile(r"(?i)open.?redirect|\bSG020\b")),
+    ("open-redirect", re.compile(r"(?i)open.?redirect|\bSG020\b|\bSG039\b")),
+    ("token-storage", re.compile(r"(?i)localStorage|sessionStorage|\bSG035\b")),
+    ("xss", re.compile(r"(?i)\bxss\b|cross.site.scripting|innerHTML|dangerouslySetInnerHTML"
+                       r"|v-html|\bSG010\b|\bSG033\b")),
+    ("postmessage", re.compile(r"(?i)postMessage|event\.origin|\bSG03[67]\b")),
+    ("sri", re.compile(r"(?i)\bintegrity\b|subresource|\bSG038\b")),
     ("csrf", re.compile(r"(?i)\bcsrf\b|\bSG028\b")),
     ("bind-all", re.compile(r"(?i)binding to all interfaces|0\.0\.0\.0|bad.host|\bB104\b")),
     ("path-traversal", re.compile(r"(?i)path.?traversal|secure_filename|\bSG02[12]\b")),
@@ -3154,6 +3303,18 @@ def _self_test_body() -> int:
         achados = [(f.rule, f.line) for f in run_custom(ScanContext(root=str(t)))]
         assert sorted(achados) == [("SG023", 1), ("SG025", 3)], achados
         ok("24: SQL: tabela sem RLS e policy aberta; RLS ligado em outra migração vale")
+
+    # --- front-end: XSS, SRI e .min.js ------------------------------------ #
+    with tempfile.TemporaryDirectory() as tmp:
+        t = Path(tmp)
+        (t / "app.js").write_text("el.innerHTML = '';\nel.innerHTML = resposta.texto;\n",
+                                  encoding="utf-8")
+        (t / "base.html").write_text(
+            '<script src="https://cdn.jsdelivr.net/npm/x@1/x.js"></script>\n', encoding="utf-8")
+        (t / "lib.min.js").write_text("a.innerHTML=b;eval(c)\n", encoding="utf-8")
+        achados = sorted((f.rule, f.file, f.line) for f in run_custom(ScanContext(root=str(t))))
+        assert achados == [("SG033", "app.js", 2), ("SG038", "base.html", 1)], achados
+        ok("25: front-end: innerHTML com dado, script de CDN sem SRI; .min.js não gera ruído")
 
     print(f"\n{C.GREEN}Todos os testes passaram.{C.END}")
     return 0

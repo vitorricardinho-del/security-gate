@@ -284,7 +284,7 @@ esta pasta estiver publicada no GitHub, num projeto seu crie o arquivo
 ```yaml
 repos:
   - repo: https://github.com/vitorricardinho-del/security-gate
-    rev: v5.7.0
+    rev: v5.8.0
     hooks:
       - id: security-gate
 ```
@@ -409,6 +409,29 @@ outro arquivo, e o gate procura em todos (até no modo `--changed`).
 
 Arquivos de teste (`tests/`, `test_*.py`) não entram nessas regras.
 
+### Novidades da v5.8: front-end
+
+**Nove regras novas para JavaScript, TypeScript, React, Vue, Svelte e
+Angular** (também olham o `<script>` dentro dos templates `.html`):
+
+| Regra | Gravidade | O que pega |
+|---|---|---|
+| SG033 | MEDIUM | **XSS**: dado dinâmico em `innerHTML`, `outerHTML`, `insertAdjacentHTML`, `document.write`, `$(...).html(x)`, `dangerouslySetInnerHTML`, `v-html`, `{@html}`, `bypassSecurityTrustHtml`. Texto fixo (`el.innerHTML = ''`) e `DOMPurify.sanitize(...)` não contam. |
+| SG034 | HIGH | `eval(...)`, `new Function(...)`, `setTimeout('texto')` |
+| SG035 | MEDIUM | token, JWT ou senha guardado no `localStorage` / `sessionStorage` |
+| SG036 | MEDIUM | `addEventListener('message', ...)` que não confere `event.origin` (Web Worker não conta) |
+| SG037 | MEDIUM | `postMessage(dados, '*')` |
+| SG038 | MEDIUM | `<script src="https://cdn...">` **sem `integrity`** (SRI). Ignora serviços que não aceitam SRI (Google Analytics, Stripe, reCAPTCHA...) e scripts dentro de `<!-- -->`. |
+| SG039 | MEDIUM | open redirect no navegador: `location.href = ...get('next')`, `router.push(query.returnTo)` |
+| SG040 | LOW | `fetch('http://...')`, `axios`, `WebSocket('ws://...')` sem criptografia (localhost não conta) |
+| SG041 | LOW | source maps públicos: `productionBrowserSourceMaps: true` (Next) ou `sourcemap: true` (Vite) |
+
+**Menos ruído:**
+- arquivos `.min.js` só são lidos para procurar **segredo vazado**;
+- as pastas de build `.next`, `.nuxt`, `.svelte-kit`, `.output`, `.vercel`,
+  `.turbo` e `coverage` são ignoradas como `node_modules`;
+- agora também lê `.cjs`, `.svelte` e `.astro`.
+
 ### Novidades da v5.7
 
 **Duas regras novas para Supabase / front-end:**
@@ -501,6 +524,15 @@ linhas comentadas e o próprio `security_gate.py`.
 | SG030 | LOW | app Flask sem cabeçalhos de segurança (CSP / `X-Frame-Options`) |
 | SG031 | MEDIUM | bucket do Storage do Supabase público |
 | SG032 | HIGH | chave secreta em variável pública (`NEXT_PUBLIC_`, `VITE_`, `REACT_APP_`...) |
+| SG033 | MEDIUM | XSS no front-end: dado dinâmico em `innerHTML`, `dangerouslySetInnerHTML`, `v-html`... |
+| SG034 | HIGH | `eval` / `new Function` / `setTimeout('texto')` no front-end |
+| SG035 | MEDIUM | token ou senha no `localStorage` / `sessionStorage` |
+| SG036 | MEDIUM | recebe `postMessage` sem conferir `event.origin` |
+| SG037 | MEDIUM | `postMessage(dados, '*')` |
+| SG038 | MEDIUM | script de CDN sem `integrity` (SRI) |
+| SG039 | MEDIUM | open redirect no front-end (`?next=`, `?redirect=`) |
+| SG040 | LOW | requisição `http://` / `ws://` sem criptografia |
+| SG041 | LOW | source maps públicos no build de produção |
 
 O SG001 também pega `app.run(` quebrado em várias linhas, e o SG004 também pega
 SQL montado numa variável antes do `execute()`.
