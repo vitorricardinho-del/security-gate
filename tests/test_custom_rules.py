@@ -117,9 +117,13 @@ def test_sg015_rota_admin(projeto, codigo, acusa):
 
 
 def test_linha_comentada_nao_conta(projeto):
-    raiz = projeto({"app.py": "# app.run(debug=True)\n",
-                    "static/a.js": "// const k = 'AIzaSyA1234567890abcdefghijklmnopqrstuv'\n"})
+    raiz = projeto({"app.py": "# app.run(debug=True)\n", "static/a.js": "// eval(request.x)\n"})
     assert not rodar_custom(raiz)
+
+
+def test_chave_em_comentario_continua_vazada(projeto):
+    raiz = projeto({"static/a.js": "// const k = 'AIzaSyA1234567890abcdefghijklmnopqrstuv'\n"})
+    assert regras(rodar_custom(raiz)) == {"SG011"}
 
 
 def test_pastas_de_terceiros_e_o_proprio_gate_sao_ignorados(projeto):

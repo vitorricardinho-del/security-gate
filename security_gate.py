@@ -57,6 +57,7 @@ import base64
 import contextlib
 import hashlib
 import html
+import io
 import json
 import os
 import re
@@ -65,6 +66,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import tokenize
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import asdict, dataclass, field
@@ -73,7 +75,7 @@ from pathlib import Path
 from collections.abc import Callable
 from urllib.parse import quote
 
-__version__ = "5.6.0"
+__version__ = "5.7.0"
 
 # --------------------------------------------------------------------------- #
 # Saída em UTF-8 (evita erro de símbolos no terminal do Windows)
@@ -379,6 +381,7 @@ LINE_RULES = [
         "id": "SG003", "sev": "HIGH", "ext": PY_EXT,
         "re": re.compile(r"""create_client\(\s*['"]https?://[^'"]+['"]\s*,\s*['"]eyJ"""
                          r"""|(?i:supabase_?\w*(key|anon|service)\w*)\s*=\s*['"]eyJ[\w-]+\."""),
+        "segredo": True,
         "msg": "Chave do Supabase escrita direto no código Python",
         "fix": "Mova SUPABASE_URL e SUPABASE_KEY para o .env e use os.getenv().",
     },
@@ -415,8 +418,9 @@ LINE_RULES = [
     },
     {
         "id": "SG009", "sev": "MEDIUM", "ext": PY_EXT,
-        "re": re.compile(r"verify\s*=\s*False"),
-        "unless": re.compile(r"jwt\.decode\("),  # isso é o SG019
+        "re": re.compile(r"(?<![\w.])verify\s*=\s*False"),
+        # jwt.decode(verify=False) é o SG019; 'def f(verify=False)' é só o valor padrão
+        "unless": re.compile(r"jwt\.decode\(|^\s*(async\s+)?def\s"),
         "msg": "Verificação de certificado SSL desligada (verify=False)",
         "fix": "Remova verify=False; se for certificado próprio, aponte verify='caminho/ca.pem'.",
     },
@@ -430,8 +434,11 @@ LINE_RULES = [
     },
     {
         "id": "SG011", "sev": "CRITICAL", "ext": TEXT_EXT,
-        "re": re.compile(r"(sk-(proj-)?[A-Za-z0-9_-]{20,}|AIza[0-9A-Za-z_-]{35}"
-                         r"|sk_live_[0-9a-zA-Z]{20,}|sk-ant-[A-Za-z0-9_-]{20,})"),
+        # (?<!...) e o dígito obrigatório: 'asterisk-linking-protocols' não é chave
+        "re": re.compile(r"(?<![A-Za-z0-9_-])(sk-(proj|ant|svcacct|admin)-[A-Za-z0-9_-]{20,}"
+                         r"|sk-(?=[A-Za-z_-]*\d)[A-Za-z0-9_-]{20,}"
+                         r"|AIza[0-9A-Za-z_-]{35}|sk_live_[0-9a-zA-Z]{20,})"),
+        "segredo": True,
         "msg": "Chave de API (OpenAI/Gemini/Anthropic/Stripe) escrita no código",
         "fix": "Revogue essa chave no painel do serviço, gere outra e guarde só no .env.",
     },
@@ -495,6 +502,24 @@ LINE_RULES = [
                "permitidos.",
     },
     {
+        "id": "SG031", "sev": "MEDIUM", "ext": PY_EXT | FRONT_EXT,
+        "re": re.compile(r"""(createBucket|updateBucket)\([^)]*\bpublic\s*:\s*true"""
+                         r"""|(create_bucket|update_bucket)\([^)]*['"]public['"]\s*:\s*True"""),
+        "msg": "Bucket do Storage criado como público (qualquer pessoa com o link baixa os arquivos)",
+        "fix": "Use public: false e gere links temporários com createSignedUrl(). Público só para "
+               "arquivos feitos para todos verem (logo, fotos de produto).",
+    },
+    {
+        "id": "SG032", "sev": "HIGH", "ext": FRONT_EXT | {".env"},
+        "re": re.compile(r"\b(NEXT_PUBLIC|VITE|REACT_APP|EXPO_PUBLIC|NUXT_PUBLIC|GATSBY|PUBLIC)_"
+                         r"\w*?(SERVICE_ROLE|SERVICE_KEY|SECRET|PRIVATE|PASSWORD)\w*"),
+        "segredo": True,
+        "msg": "Chave secreta numa variável pública (NEXT_PUBLIC_/VITE_/REACT_APP_...): o build "
+               "coloca o valor no JavaScript que vai pro navegador",
+        "fix": "Tire o prefixo público: o segredo só pode ser lido no servidor (API route, "
+               "server action, Edge Function). No navegador use só a chave anon.",
+    },
+    {
         "id": "SG022", "sev": "MEDIUM", "ext": PY_EXT,
         "re": re.compile(r"\.save\([^)]*\.filename\b"),
         "unless": re.compile(r"secure_filename\("),
@@ -547,6 +572,53 @@ def _is_comment(line: str, ext: str) -> bool:
     return False
 
 
+def _py_sem_comentarios(texto: str) -> list[str]:
+    """
+    As linhas do .py com docstrings apagadas e o '# comentário' do fim da linha
+    cortado (mesmo número de linhas). Strings de verdade (SQL montado, por
+    exemplo) continuam. Código que o Python não entende volta como está.
+    """
+    linhas = texto.splitlines()
+    try:
+        toks = list(tokenize.generate_tokens(io.StringIO(texto).readline))
+    except (tokenize.TokenError, IndentationError, SyntaxError):
+        return linhas
+    saida = list(linhas)
+    inicio_de_linha = {tokenize.NEWLINE, tokenize.INDENT, tokenize.DEDENT}
+    anterior = tokenize.NEWLINE
+    for i, t in enumerate(toks):
+        if t.type == tokenize.COMMENT:
+            r, c = t.start
+            if r <= len(saida):
+                saida[r - 1] = saida[r - 1][:c].rstrip()
+            continue
+        if t.type == tokenize.NL:
+            continue
+        if t.type == tokenize.STRING and anterior in inicio_de_linha:
+            seguinte = next((x for x in toks[i + 1:]
+                             if x.type not in (tokenize.COMMENT, tokenize.NL)), None)
+            if seguinte is None or seguinte.type in (tokenize.NEWLINE, tokenize.ENDMARKER):
+                for r in range(t.start[0], min(t.end[0], len(saida)) + 1):
+                    saida[r - 1] = ""  # docstring / texto solto
+        anterior = t.type
+    return saida
+
+
+def _eh_arquivo_de_teste(rel: str) -> bool:
+    partes = _posix(rel).split("/")
+    nome = partes[-1]
+    return (any(p in ("tests", "test", "__tests__", "spec") for p in partes[:-1])
+            or nome.startswith("test_") or re.search(r"_test\.py$|\.(test|spec)\.[jt]sx?$", nome)
+            is not None)
+
+
+_REGRAS_DE_SEGREDO = {"SG002", "SG003", "SG011", "SG013", "SG014", "SG032"}
+
+
+def _eh_env(nome: str) -> bool:
+    return nome == ".env" or nome.startswith(".env.")
+
+
 def _iter_project_files(root: str, excludes: list[str]):
     pular = set(DEFAULT_EXCLUDES) | set(excludes)
     for dirpath, dirnames, filenames in os.walk(root):
@@ -555,7 +627,7 @@ def _iter_project_files(root: str, excludes: list[str]):
             if nome.startswith("security_gate"):
                 continue  # não escaneia o próprio gate (ele contém os padrões)
             p = Path(dirpath) / nome
-            if p.suffix.lower() not in TEXT_EXT:
+            if p.suffix.lower() not in TEXT_EXT and not _eh_env(nome):
                 continue
             try:
                 if p.stat().st_size > MAX_FILE_BYTES:
@@ -569,7 +641,8 @@ def _iter_changed_files(ctx: ScanContext):
     pular = list(set(DEFAULT_EXCLUDES) | set(ctx.excludes))
     for rel in ctx.changed or []:
         p = Path(ctx.root) / rel
-        if (p.suffix.lower() not in TEXT_EXT or p.name.startswith("security_gate")
+        if ((p.suffix.lower() not in TEXT_EXT and not _eh_env(p.name))
+                or p.name.startswith("security_gate")
                 or _in_excluded(rel, pular) or not p.is_file()):
             continue
         try:
@@ -821,6 +894,28 @@ def _sql_rls_ligado(textos: list[str]) -> set[tuple[str, str]]:
     return ligadas
 
 
+def _sql_valores(tupla: str) -> list[str]:
+    return [v.strip() for v in re.findall(r"'(?:[^']|'')*'|[^,]+", tupla)]
+
+
+def _sql_bucket_publico(cmd: str) -> bool:
+    """insert into storage.buckets (..., public) values (..., true) / update ... public = true."""
+    if re.match(r"^update\s+storage\.buckets\s+set\b.*\bpublic\s*=\s*true\b", cmd):
+        return True
+    m = re.match(r"^insert\s+into\s+storage\.buckets\s*\(([^)]*)\)\s*values\s*(.*)$", cmd)
+    if not m:
+        return False
+    colunas = [c.strip().strip('"') for c in m.group(1).split(",")]
+    if "public" not in colunas:
+        return False
+    i = colunas.index("public")
+    for tupla in re.findall(r"\(((?:'(?:[^']|'')*'|[^()'])*)\)", m.group(2)):
+        valores = _sql_valores(tupla)
+        if i < len(valores) and valores[i] == "true":
+            return True
+    return False
+
+
 def _sql_papeis(resto: str) -> set[str]:
     m = re.search(r"\bto\s+(.+?)(?=\s+using\b|\s+with\s+check\b|$)", resto)
     if not m:
@@ -900,6 +995,14 @@ def _check_sql(texto: str, rel: str, rls_ligado: set[tuple[str, str]]) -> list[F
                 "ser enganada por objetos de outro schema)",
                 "Acrescente na função: set search_path = '' (e use nomes completos, ex. "
                 "public.tabela).")
+            continue
+
+        if _sql_bucket_publico(cmd):
+            add("SG031", linha,
+                "Bucket do Storage criado como público (qualquer pessoa com o link baixa "
+                "os arquivos)",
+                "Use public = false e gere links temporários (createSignedUrl). Público só "
+                "para arquivos feitos para todos verem.")
             continue
 
         m = re.match(r"^grant\s+(.+?)\s+on\s+.+?\s+to\s+(.+)$", cmd)
@@ -1065,17 +1168,23 @@ def run_custom(ctx: ScanContext) -> list[Finding]:
     for p in arquivos:
         ext = p.suffix.lower()
         rel = _rel(p, path)
-        if _is_gitignored(rel, ctx.gitignored):
+        env = _eh_env(p.name)
+        # o .env costuma estar no .gitignore, mas NEXT_PUBLIC_/VITE_ dele vão pro
+        # navegador no build do mesmo jeito: esse arquivo é sempre lido
+        if _is_gitignored(rel, ctx.gitignored) and not env:
             continue
         try:
             texto = p.read_text(encoding="utf-8", errors="ignore")
         except OSError:
             continue
         lines = texto.splitlines()
+        if env:
+            ext = ".env"
+        codigo = _py_sem_comentarios(texto) if ext in PY_EXT else None
         if ext in SQL_EXT:
             sqls.append((rel, texto))
         elif ext in PY_EXT:
-            pys.append((rel, texto))
+            pys.append((rel, "\n".join(codigo)))
         elif ext in TEMPLATE_EXT:
             templates.append(texto)
         regras = [r for r in LINE_RULES
@@ -1083,11 +1192,18 @@ def run_custom(ctx: ScanContext) -> list[Finding]:
                   and not (r.get("unless_file") and r["unless_file"].search(texto))]
 
         for n, linha in enumerate(lines, 1):
-            if _is_comment(linha, ext):
-                continue
+            if codigo is not None:
+                so_codigo = codigo[n - 1] if n <= len(codigo) else linha
+            else:
+                so_codigo = "" if _is_comment(linha, ext) or (env and linha.lstrip()
+                                                               .startswith("#")) else linha
             for r in regras:
-                alvo = r["strip"].sub("", linha) if r.get("strip") else linha
-                if r["re"].search(alvo) and not (r.get("unless") and r["unless"].search(linha)):
+                # chave vazada em comentário continua vazada: regras de segredo leem tudo
+                texto_regra = linha if r.get("segredo") else so_codigo
+                if not texto_regra:
+                    continue
+                alvo = r["strip"].sub("", texto_regra) if r.get("strip") else texto_regra
+                if r["re"].search(alvo) and not (r.get("unless") and r["unless"].search(texto_regra)):
                     findings.append(Finding(
                         tool="custom", severity=r["sev"], rule=r["id"],
                         message=r["msg"], file=rel, line=n, fix=r["fix"],
@@ -1105,11 +1221,11 @@ def run_custom(ctx: ScanContext) -> list[Finding]:
                         ))
 
         if ext in PY_EXT and "SG015" not in _CUSTOM_DISABLED:
-            findings.extend(_check_admin_routes(lines, rel))
+            findings.extend(_check_admin_routes(codigo, rel))
         if ext in PY_EXT and "SG001" not in _CUSTOM_DISABLED:
-            findings.extend(_check_multiline_run(lines, rel))
+            findings.extend(_check_multiline_run(codigo, rel))
         if ext in PY_EXT and "SG004" not in _CUSTOM_DISABLED:
-            findings.extend(_check_indirect_sql(lines, rel))
+            findings.extend(_check_indirect_sql(codigo, rel))
 
     if sqls:
         # o 'enable row level security' pode estar em outra migração: olha todas
@@ -1141,8 +1257,19 @@ def run_custom(ctx: ScanContext) -> list[Finding]:
                     texto = p.read_text(encoding="utf-8", errors="ignore")
                 except OSError:
                     continue
-                (pys.append((rel, texto)) if ext in PY_EXT else templates.append(texto))
+                if ext in PY_EXT:
+                    pys.append((rel, "\n".join(_py_sem_comentarios(texto))))
+                else:
+                    templates.append(texto)
         findings.extend(_check_flask_project(pys, "\n".join(templates)))
+
+    # código de teste não vai pra produção: avisa (LOW) mas não reprova.
+    # Segredo vazado continua grave em qualquer arquivo.
+    for f in findings:
+        if (f.rule not in _REGRAS_DE_SEGREDO and f.severity != "LOW"
+                and _eh_arquivo_de_teste(f.file)):
+            f.message += f" [arquivo de teste: era {f.severity}]"
+            f.severity = "LOW"
 
     checar_gitignore = ctx.changed is None or any(
         Path(r).name in (".gitignore", ".env") for r in ctx.changed)

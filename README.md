@@ -260,7 +260,7 @@ esta pasta estiver publicada no GitHub, num projeto seu crie o arquivo
 ```yaml
 repos:
   - repo: https://github.com/vitorricardinho-del/security-gate
-    rev: v5.6.0
+    rev: v5.7.0
     hooks:
       - id: security-gate
 ```
@@ -385,6 +385,33 @@ outro arquivo, e o gate procura em todos (até no modo `--changed`).
 
 Arquivos de teste (`tests/`, `test_*.py`) não entram nessas regras.
 
+### Novidades da v5.7
+
+**Duas regras novas para Supabase / front-end:**
+
+| Regra | O que pega |
+|---|---|
+| SG031 | bucket do Storage **público**: `insert into storage.buckets (..., public) values (..., true)`, `update storage.buckets set public = true`, `createBucket(..., { public: true })` ou `create_bucket(..., {"public": True})` |
+| SG032 | **chave secreta em variável pública**: `NEXT_PUBLIC_`, `VITE_`, `REACT_APP_`, `EXPO_PUBLIC_`, `NUXT_PUBLIC_` com `SERVICE_ROLE`, `SECRET`, `PRIVATE` ou `PASSWORD` no nome. O build coloca o valor no JavaScript que vai para o navegador. Lê os arquivos `.env*`, mesmo os que estão no `.gitignore`. |
+
+**Muito menos falso alarme.** Testado no código de 80+ bibliotecas
+conhecidas (pip, bandit, semgrep, peewee...): os alarmes que reprovariam
+caíram de **82 para 16**. O que mudou:
+- em Python, **docstrings e comentários no fim da linha** não contam mais;
+- **arquivos de teste** (`tests/`, `test_*.py`, `*.spec.ts`...) só avisam
+  (LOW), sem reprovar;
+- o SG011 não confunde mais palavras como `asterisk-linking-...` com uma
+  chave `sk-...`;
+- o SG009 não acusa mais `self._verify = False` nem `def f(verify=False)`.
+
+Regras de **segredo vazado** (chave de API, chave do Supabase, `SECRET_KEY`)
+continuam olhando comentários, docstrings e arquivos de teste: uma chave num
+comentário vazou do mesmo jeito.
+
+**Pronto para o PyPI.** O pacote passa no `twine check`, e o workflow
+`publish.yml` publica sozinho a cada Release no GitHub, sem guardar senha
+nem token (Trusted Publishing).
+
 ## 3. A política (o "portão" de verdade)
 
 É a regra que decide. Por padrão: **reprova se achar `HIGH` ou `CRITICAL`**,
@@ -448,12 +475,16 @@ linhas comentadas e o próprio `security_gate.py`.
 | SG028 | MEDIUM | rotas POST com login por sessão e sem proteção CSRF |
 | SG029 | MEDIUM | rota de login sem limite de tentativas |
 | SG030 | LOW | app Flask sem cabeçalhos de segurança (CSP / `X-Frame-Options`) |
+| SG031 | MEDIUM | bucket do Storage do Supabase público |
+| SG032 | HIGH | chave secreta em variável pública (`NEXT_PUBLIC_`, `VITE_`, `REACT_APP_`...) |
 
 O SG001 também pega `app.run(` quebrado em várias linhas, e o SG004 também pega
 SQL montado numa variável antes do `execute()`.
 
 São regras por padrão de texto: rápidas e boas para pegar os erros mais
-comuns, mas podem dar falso alarme. Para esses casos use a lista `ignore` ou
+comuns, mas podem dar falso alarme. Em Python, docstrings e comentários não
+contam (menos para as regras de segredo vazado), e achados em arquivos de
+teste viram `LOW`. Para esses casos use a lista `ignore` ou
 desligue a regra em `[custom] disable` no `security_gate.toml`.
 
 ## 7. Arquivo de configuração (`security_gate.toml`)

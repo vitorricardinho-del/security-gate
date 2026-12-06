@@ -3,6 +3,32 @@
 Formato baseado em [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/).
 Versões seguem [SemVer](https://semver.org/lang/pt-BR/): `MAIOR.MENOR.CORREÇÃO`.
 
+## [5.7.0] — 2026-12-06
+
+### Adicionado
+- SG031: bucket do Storage do Supabase público (SQL `insert`/`update` em
+  `storage.buckets`, `createBucket`/`create_bucket` com `public: true`).
+- SG032: chave secreta em variável pública (`NEXT_PUBLIC_`, `VITE_`,
+  `REACT_APP_`, `EXPO_PUBLIC_`, `NUXT_PUBLIC_`, `GATSBY_`), em código e nos
+  arquivos `.env*` (mesmo os que estão no `.gitignore`).
+- Pronto para o PyPI: `[project.urls]`, `MANIFEST.in` e workflow
+  `publish.yml` com Trusted Publishing (publica a cada Release, sem token).
+
+### Corrigido
+- SG011 acusava palavras comuns como chave (`asterisk-linking-...` contém
+  `sk-linking-...`). Agora a chave precisa começar como palavra separada, e
+  um `sk-` sem prefixo conhecido precisa ter algum número.
+- SG009 não acusa mais `self._verify = False` nem `def f(verify=False)`.
+
+### Alterado
+- Em Python, docstrings e comentários no fim da linha não contam mais para
+  as regras de código. As regras de segredo vazado continuam lendo tudo
+  (uma chave num comentário vazou do mesmo jeito).
+- Achados em arquivos de teste (`tests/`, `test_*.py`, `*_test.py`,
+  `*.spec.ts`, `__tests__/`) viram `LOW`, exceto segredo vazado.
+- Medido no código de 80+ bibliotecas conhecidas: alarmes que reprovariam
+  caíram de 82 para 16.
+
 ## [5.6.0] — 2026-12-05
 
 ### Adicionado

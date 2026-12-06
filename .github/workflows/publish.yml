@@ -1,0 +1,66 @@
+# Publica no PyPI quando um Release é publicado no GitHub.
+#
+# Usa "Trusted Publishing": nenhuma senha ou token fica guardado no GitHub.
+# Configuração (uma vez só) em https://pypi.org/manage/account/publishing/ :
+#   PyPI Project Name: security-gate
+#   Owner:             vitorricardinho-del
+#   Repository name:   security-gate
+#   Workflow name:     publish.yml
+#   Environment name:  pypi
+name: publish
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Testes antes de publicar
+        run: |
+          pip install ".[dev]"
+          ruff check .
+          pytest
+          python security_gate.py --self-test
+      - name: Versão do pacote = tag do release
+        if: github.event_name == 'release'
+        run: |
+          VERSAO=$(python -c "import security_gate; print(security_gate.__version__)")
+          TAG="${GITHUB_REF_NAME#v}"
+          if [ "$VERSAO" != "$TAG" ]; then
+            echo "::error::A tag ($GITHUB_REF_NAME) não bate com __version__ ($VERSAO)."
+            exit 1
+          fi
+      - name: Gerar o pacote
+        run: |
+          pip install build twine
+          python -m build
+          twine check --strict dist/*
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: dist/
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/project/security-gate/
+    permissions:
+      id-token: write   # necessário para o Trusted Publishing
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist/
+      - uses: pypa/gh-action-pypi-publish@release/v1
