@@ -415,6 +415,23 @@ outro arquivo, e o gate procura em todos (até no modo `--changed`).
 
 Arquivos de teste (`tests/`, `test_*.py`) não entram nessas regras.
 
+### Novidades da v5.13: medido em apps reais
+
+Rodei o gate em 8 apps do GitHub: 5 vulneráveis de propósito (NodeGoat,
+pygoat, DVGA, dvpwa, Vulnerable-Flask-App) e 3 bem feitos (Flask, microblog,
+API Express). Com isso corrigi os alarmes falsos e acrescentei as regras que
+faltavam:
+
+| Medida | v5.12 | v5.13 |
+|---|---|---|
+| Falhas conhecidas encontradas | 57% | **75%** |
+| Achados que reprovam e são problema real | 67% | **98%** |
+| Alarmes falsos reprovando apps limpos | 21 | **0** |
+
+Regras novas: **SG053** (`$where` do Mongo com texto), **SG054** (`autoescape`
+desligado) e **SG055** (segredo de sessão/JWT fixo em JS). Detalhes e limites
+conhecidos em [docs/benchmark.md](docs/benchmark.md).
+
 ### Novidades da v5.12: mensagens em inglês (`--lang en`)
 
 ```bash

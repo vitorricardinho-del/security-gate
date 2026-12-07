@@ -75,7 +75,7 @@ from pathlib import Path
 from collections.abc import Callable
 from urllib.parse import quote
 
-__version__ = "5.12.0"
+__version__ = "5.13.0"
 
 # --------------------------------------------------------------------------- #
 # Saída em UTF-8 (evita erro de símbolos no terminal do Windows)
@@ -478,7 +478,9 @@ LINE_RULES = [
     {
         "id": "SG006", "sev": "MEDIUM", "ext": PY_EXT,
         "re": re.compile(r"render_template_string\("),
-        "unless": re.compile(r"render_template_string\(\s*(f['\"]|[^)]*\+)"),
+        # a própria definição (def render_template_string(...)) não é uso
+        "unless": re.compile(r"render_template_string\(\s*(f['\"]|[^)]*\+)"
+                             r"|\bdef\s+render_template_string\("),
         "msg": "Uso de render_template_string (confira se não recebe dado do usuário)",
         "fix": "Prefira render_template() com arquivo .html.",
     },
@@ -617,7 +619,7 @@ LINE_RULES = [
                "precisar mesmo de HTML, limpe antes: DOMPurify.sanitize(html).",
     },
     {
-        "id": "SG034", "sev": "HIGH", "ext": FRONT_EXT,
+        "id": "SG034", "sev": "HIGH", "ext": FRONT_EXT, "so_script": True,
         "re": re.compile(r"(?<![.\w$])eval\s*\(|\bnew\s+Function\s*\("
                          r"|\bset(Timeout|Interval)\(\s*['\"`]"),
         "msg": "eval / new Function / setTimeout com texto no front-end (executa código "
@@ -635,6 +637,33 @@ LINE_RULES = [
                "roubar a sessão)",
         "fix": "Prefira cookie HttpOnly + Secure + SameSite feito pelo servidor. Se usar o "
                "cliente do Supabase, deixe ele cuidar da sessão e nunca guarde senha.",
+    },
+    # --- back-end em JavaScript (Node/Express) e motores de template ---------- #
+    {
+        "id": "SG053", "sev": "HIGH", "ext": JS_EXT,
+        # $where roda JavaScript dentro do Mongo: texto montado com dado vira injeção
+        "re": re.compile(r"""\$where['"]?\s*:\s*(`[^`]*\$\{|(['"])(?:(?!\2).)*\2\s*\+)"""),
+        "msg": "Filtro $where do Mongo montado com texto (NoSQL injection: o dado vira "
+               "código executado no banco)",
+        "fix": "Não use $where: troque por operadores normais ({ userId: id, stocks: { $gt: n } }) "
+               "com valores convertidos (Number(x)).",
+    },
+    {
+        "id": "SG054", "sev": "HIGH", "ext": PY_EXT | JS_EXT,
+        "re": re.compile(r"""\bautoescape['"]?\s*[=:]\s*(False|false)\b"""),
+        "msg": "Escape automático do template desligado (autoescape) — todo dado mostrado "
+               "na página vira risco de XSS",
+        "fix": "Deixe o autoescape ligado (é o padrão) e marque como seguro só o HTML que você "
+               "mesmo gerou.",
+    },
+    {
+        "id": "SG055", "sev": "HIGH", "ext": JS_EXT,
+        "re": re.compile(r"""(?i)\b\w*(cookie|session|jwt|token|app|auth)_?secret\w*['"]?\s*[:=]\s*"""
+                         r"""['"][^'"\s]{8,}['"]"""),
+        "msg": "Segredo de sessão/cookie/JWT fixo no código JavaScript (permite forjar "
+               "sessões e tokens)",
+        "fix": "Leia de variável de ambiente: secret: process.env.SESSION_SECRET (e troque o "
+               "valor que já foi publicado).",
     },
     {
         "id": "SG037", "sev": "MEDIUM", "ext": FRONT_EXT,
@@ -1005,6 +1034,54 @@ def _py_sem_comentarios(texto: str) -> list[str]:
     return saida
 
 
+_PASTAS_DE_TERCEIROS = {"vendor", "vendors", "third_party", "third-party", "bower_components",
+                        "jspm_packages", "web_modules"}
+_LIB_CONHECIDA = re.compile(
+    r"(?i)^(jquery|bootstrap|materialize|raphael|angular|react(-dom)?|vue|lodash|underscore|"
+    r"moment|d3|chart|popper|backbone|knockout|handlebars|mustache|highcharts|modernizr|"
+    r"require|zepto|prototype|mootools|dojo|ckeditor|tinymce|codemirror|swagger-ui\w*|"
+    r"socket\.io|semantic|foundation|uikit|alpine|htmx|showdown|marked|prism|highlight)"
+    r"([-.][\w.-]*)?\.js$")
+
+
+_ATRIBUTO_ON_RE = re.compile(r"(?i)\son[a-z]+\s*=\s*['\"]|\bhref\s*=\s*['\"]\s*javascript:")
+
+
+def _linhas_de_script(texto: str) -> set[int]:
+    """Linhas (a partir de 1) que ficam dentro de <script>...</script> num HTML."""
+    linhas: set[int] = set()
+    for m in re.finditer(r"(?is)<script\b[^>]*>(.*?)(</script\s*>|$)", texto):
+        inicio = texto.count("\n", 0, m.start(1)) + 1
+        fim = inicio + m.group(1).count("\n")
+        linhas.update(range(inicio, fim + 1))
+    return linhas
+
+
+def _eh_biblioteca(rel: str, nome: str, lines: list[str]) -> bool:
+    """
+    Biblioteca de terceiros copiada para o projeto (jquery.js, vendor/, bundle
+    minificado). O código dela não é do app: aqui só vale procurar segredo vazado.
+    """
+    nome_l = nome.lower()
+    if ".min." in nome_l or nome_l.endswith(("-min.js", ".bundle.js")):
+        return True
+    if Path(nome_l).suffix not in JS_EXT:
+        return False
+    if any(d.lower() in _PASTAS_DE_TERCEIROS for d in _posix(rel).split("/")[:-1]):
+        return True
+    if _LIB_CONHECIDA.match(nome_l):
+        return True
+    cabeca = "\n".join(lines[:5])
+    if re.match(r"\s*/\*!", cabeca) and re.search(r"(?i)\bv?\d+\.\d+|licen[sc]e|copyright", cabeca):
+        return True  # banner de licença /*! Lib v1.2 */ das bibliotecas publicadas
+    # minificado sem .min no nome: linhas gigantes (código escrito à mão fica perto de 40)
+    if not lines:
+        return False
+    longas = sum(1 for linha in lines if len(linha) > 1000)
+    media = sum(map(len, lines)) / len(lines)
+    return (longas > 0 and longas * 20 >= len(lines)) or (len(lines) >= 5 and media > 200)
+
+
 def _eh_arquivo_de_teste(rel: str) -> bool:
     partes = _posix(rel).split("/")
     nome = partes[-1]
@@ -1013,17 +1090,35 @@ def _eh_arquivo_de_teste(rel: str) -> bool:
             is not None)
 
 
-_REGRAS_DE_SEGREDO = {"SG002", "SG003", "SG011", "SG013", "SG014", "SG032", "SG043"}
+# Chave de serviço vazada continua grave até em arquivo de teste. A SECRET_KEY
+# do Flask (SG002) não: num teste ela é um valor qualquer só para o teste rodar.
+_REGRAS_DE_SEGREDO = {"SG003", "SG011", "SG013", "SG014", "SG032", "SG043"}
 
 
 def _eh_env(nome: str) -> bool:
     return nome == ".env" or nome.startswith(".env.")
 
 
+def _eh_virtualenv(pasta: Path) -> bool:
+    return ((pasta / "pyvenv.cfg").is_file() or (pasta / "bin" / "activate").is_file()
+            or (pasta / "Scripts" / "activate").is_file())
+
+
+# "env" costuma ser um virtualenv, mas também é nome comum de pasta de config
+# (config/env/production.js): só pula quando é mesmo um virtualenv
+_PULA_SE_FOR_VENV = {"env"}
+
+
+def _pula_pasta(pai: str, nome: str, pular: set[str]) -> bool:
+    if nome not in pular:
+        return False
+    return nome not in _PULA_SE_FOR_VENV or _eh_virtualenv(Path(pai) / nome)
+
+
 def _iter_project_files(root: str, excludes: list[str]):
     pular = set(DEFAULT_EXCLUDES) | set(excludes)
     for dirpath, dirnames, filenames in os.walk(root):
-        dirnames[:] = [d for d in dirnames if d not in pular]
+        dirnames[:] = [d for d in dirnames if not _pula_pasta(dirpath, d, pular)]
         for nome in filenames:
             if nome.startswith("security_gate"):
                 continue  # não escaneia o próprio gate (ele contém os padrões)
@@ -1040,13 +1135,17 @@ def _iter_project_files(root: str, excludes: list[str]):
 
 
 def _iter_changed_files(ctx: ScanContext):
-    pular = list(set(DEFAULT_EXCLUDES) | set(ctx.excludes))
+    pular = set(DEFAULT_EXCLUDES) | set(ctx.excludes)
     for rel in ctx.changed or []:
         p = Path(ctx.root) / rel
+        pastas = _posix(rel).split("/")[:-1]
+        em_pasta_pulada = any(_pula_pasta(str(Path(ctx.root, *pastas[:i])), d, pular)
+                              for i, d in enumerate(pastas))
         if ((p.suffix.lower() not in TEXT_EXT and not _eh_env(p.name)
              and _tipo_infra(rel, p.name) != "docker")
                 or p.name.startswith("security_gate")
-                or _in_excluded(rel, pular) or not p.is_file()):
+                or em_pasta_pulada or _in_excluded(rel, list(pular - _PULA_SE_FOR_VENV))
+                or not p.is_file()):
             continue
         try:
             if p.stat().st_size > MAX_FILE_BYTES:
@@ -1286,6 +1385,28 @@ def _sql_comandos(texto: str):
         yield linha, " ".join(cmd.split()).lower()
 
 
+# Sinais de que o SQL é de um banco com RLS/PostgREST (Supabase). Sem nenhum
+# sinal no projeto, "tabela sem RLS" não se aplica: num SQLite, num Prisma ou
+# num Postgres atrás de um back-end próprio ninguém chega na tabela com a chave anon.
+_SQL_SINAL_SUPABASE = re.compile(
+    r"(?i)\bauth\.(uid|jwt|role)\s*\(|\bauth\.users\b|\bstorage\.(buckets|objects)\b"
+    r"|\bto\s+(anon|authenticated|service_role)\b|\brow\s+level\s+security\b|supabase")
+_SINAL_SUPABASE = re.compile(r"(?i)supabase")
+
+
+def _projeto_usa_supabase(root: str, excludes: list[str]) -> bool:
+    """Algum arquivo do projeto (código, dependências, .env, pasta supabase/) cita o Supabase."""
+    for p in _iter_project_files(root, excludes):
+        if _SINAL_SUPABASE.search(_rel(p, root)):
+            return True
+        try:
+            if _SINAL_SUPABASE.search(p.read_text(encoding="utf-8", errors="ignore")):
+                return True
+        except OSError:
+            continue
+    return False
+
+
 def _sql_rls_ligado(textos: list[str]) -> set[tuple[str, str]]:
     """Tabelas que têm 'enable row level security' em algum arquivo .sql."""
     ligadas = set()
@@ -1326,7 +1447,8 @@ def _sql_papeis(resto: str) -> set[str]:
     return {p.strip().strip('"') for p in m.group(1).split(",")}
 
 
-def _check_sql(texto: str, rel: str, rls_ligado: set[tuple[str, str]]) -> list[Finding]:
+def _check_sql(texto: str, rel: str, rls_ligado: set[tuple[str, str]],
+               supabase: bool = True) -> list[Finding]:
     achados: list[Finding] = []
 
     def add(regra: str, linha: int, msg: str, fix: str, sev: str | None = None):
@@ -1339,8 +1461,8 @@ def _check_sql(texto: str, rel: str, rls_ligado: set[tuple[str, str]]) -> list[F
         m = SQL_CREATE_TABLE_RE.match(cmd)
         if m:
             chave = _sql_nome(m.group(2), m.group(3))
-            if (not m.group(1) and chave[0] == "public" and chave not in rls_ligado
-                    and chave not in vistas):
+            if (supabase and not m.group(1) and chave[0] == "public"
+                    and chave not in rls_ligado and chave not in vistas):
                 vistas.add(chave)
                 add("SG023", linha,
                     M("Tabela '{tabela}' sem RLS: com a chave anon, qualquer pessoa lê e "
@@ -1570,6 +1692,7 @@ def run_custom(ctx: ScanContext) -> list[Finding]:
     sqls: list[tuple[str, str]] = []
     pys: list[tuple[str, str]] = []
     templates: list[str] = []
+    cita_supabase = False
     for p in arquivos:
         ext = p.suffix.lower()
         rel = _rel(p, path)
@@ -1583,6 +1706,8 @@ def run_custom(ctx: ScanContext) -> list[Finding]:
         except OSError:
             continue
         lines = texto.splitlines()
+        if not cita_supabase and (_SINAL_SUPABASE.search(rel) or _SINAL_SUPABASE.search(texto)):
+            cita_supabase = True
         if env:
             ext = ".env"
         infra = _tipo_infra(rel, p.name)
@@ -1595,13 +1720,16 @@ def run_custom(ctx: ScanContext) -> list[Finding]:
             pys.append((rel, "\n".join(codigo)))
         elif ext in TEMPLATE_EXT:
             templates.append(texto)
-        # .min.js é biblioteca/bundle: só procura segredo vazado (o resto é ruído)
-        minificado = ".min." in p.name.lower()
+        # biblioteca/bundle (.min.js, jquery.js, vendor/): só procura segredo vazado
+        minificado = _eh_biblioteca(rel, p.name, lines)
         regras = [r for r in LINE_RULES
                   if ext in r["ext"] and r["id"] not in _CUSTOM_DISABLED
                   and (not minificado or r.get("segredo"))
                   and not (r.get("arquivo") and not r["arquivo"].search(p.name))
                   and not (r.get("unless_file") and r["unless_file"].search(texto))]
+        # num .html, regra "so_script" só olha código: <script> e atributos on...=
+        # (o texto da página pode só citar eval() num tutorial)
+        script_html = _linhas_de_script(texto) if ext in (".html", ".htm") else None
 
         for n, linha in enumerate(lines, 1):
             if codigo is not None:
@@ -1613,6 +1741,9 @@ def run_custom(ctx: ScanContext) -> list[Finding]:
                 # chave vazada em comentário continua vazada: regras de segredo leem tudo
                 texto_regra = linha if r.get("segredo") else so_codigo
                 if not texto_regra:
+                    continue
+                if (r.get("so_script") and script_html is not None and n not in script_html
+                        and not _ATRIBUTO_ON_RE.search(linha)):
                     continue
                 alvo = r["strip"].sub("", texto_regra) if r.get("strip") else texto_regra
                 if r["re"].search(alvo) and not (r.get("unless") and r["unless"].search(texto_regra)):
@@ -1657,8 +1788,10 @@ def run_custom(ctx: ScanContext) -> list[Finding]:
                     except OSError:
                         continue
         ligadas = _sql_rls_ligado(todos)
+        supabase = (cita_supabase or any(_SQL_SINAL_SUPABASE.search(t) for t in todos)
+                    or (ctx.changed is not None and _projeto_usa_supabase(path, ctx.excludes)))
         for rel, texto in sqls:
-            findings.extend(_check_sql(texto, rel, ligadas))
+            findings.extend(_check_sql(texto, rel, ligadas, supabase))
 
     if pys and not {"SG028", "SG029", "SG030"} <= _CUSTOM_DISABLED:
         if ctx.changed is not None:
@@ -1715,9 +1848,15 @@ def run_bandit(ctx: ScanContext) -> list[Finding]:
     data = _json_do_scanner(cp)
     mapa = {"LOW": "LOW", "MEDIUM": "MEDIUM", "HIGH": "HIGH"}
     for r in data.get("results", []):
+        sev = mapa.get(str(r.get("issue_severity", "LOW")).upper(), "LOW")
+        # B324 (md5/sha1) acusa todo hash fraco, até o do Gravatar ou de cache:
+        # só reprova quando a linha mexe com senha
+        if (r.get("test_id") == "B324" and sev == "HIGH"
+                and not re.search(r"(?i)pass|senha|pwd|credential", str(r.get("code", "")))):
+            sev = "MEDIUM"
         findings.append(Finding(
             tool="bandit",
-            severity=mapa.get(str(r.get("issue_severity", "LOW")).upper(), "LOW"),
+            severity=sev,
             message=r.get("issue_text", "problema de segurança"),
             file=r.get("filename", ""),
             line=r.get("line_number", 0),
@@ -2052,7 +2191,9 @@ TAINT_RULES: list[dict] = [
            "SSRF: dado da requisição decide a URL que o servidor acessa.",
            "Não aceite a URL inteira do usuário: use uma lista de domínios permitidos e bloqueie IPs internos.",
            [_sink("fetch($U, ...)", "axios($U, ...)", "got($U, ...)", "axios.$M($U, ...)",
-                  "got.$M($U, ...)", "http.get($U, ...)", "https.get($U, ...)", foco="$U")],
+                  "got.$M($U, ...)", "http.get($U, ...)", "https.get($U, ...)",
+                  "needle.$M($U, ...)", "needle($M, $U, ...)", "request($U, ...)",
+                  "request.$M($U, ...)", "superagent.$M($U, ...)", foco="$U")],
            cwe="CWE-918"),
     _regra("sg-taint-js-redirect", "js", "WARNING",
            "Open redirect: dado da requisição decide para onde o usuário é redirecionado.",
@@ -2770,6 +2911,13 @@ def run_gate(ctx: ScanContext, fail_on: list[str], only: list[str] | None,
     cwd = Path.cwd()
     for f in brutos:
         f.file = _normalize_file(f.file, root_abs, cwd)
+        # código de teste não vai pra produção: o custom já rebaixa os dele;
+        # aqui vale o mesmo para bandit e semgrep (menos regra de segredo vazado)
+        if (f.tool in ("bandit", "semgrep") and f.severity not in ("LOW", "INFO")
+                and not re.search(r"(?i)secret|credential|password|token|private.key", f.rule)
+                and _eh_arquivo_de_teste(f.file)):
+            f.message += M(" [arquivo de teste: era {sev}]", sev=f.severity)
+            f.severity = "LOW"
 
     # Arquivos que o .gitignore ignora não vão pro GitHub: não reprovam
     if ctx.gitignored:
@@ -4860,6 +5008,22 @@ _EN: dict[str, str] = {
     "deixe ele cuidar da sessão e nunca guarde senha.":
         "Prefer an HttpOnly + Secure + SameSite cookie set by the server. If you use the Supabase client, "
         "let it handle the session and never store passwords.",
+    "Filtro $where do Mongo montado com texto (NoSQL injection: o dado vira código executado no banco)":
+        "Mongo $where filter built from text (NoSQL injection: the data becomes code run in the database)",
+    "Não use $where: troque por operadores normais ({ userId: id, stocks: { $gt: n } }) com valores "
+    "convertidos (Number(x)).":
+        "Don't use $where: switch to regular operators ({ userId: id, stocks: { $gt: n } }) with "
+        "converted values (Number(x)).",
+    "Escape automático do template desligado (autoescape) — todo dado mostrado na página vira risco de XSS":
+        "Template auto-escaping turned off (autoescape) — every value shown on the page becomes an XSS risk",
+    "Deixe o autoescape ligado (é o padrão) e marque como seguro só o HTML que você mesmo gerou.":
+        "Keep autoescape on (it's the default) and mark as safe only HTML you generated yourself.",
+    "Segredo de sessão/cookie/JWT fixo no código JavaScript (permite forjar sessões e tokens)":
+        "Session/cookie/JWT secret hardcoded in JavaScript (lets anyone forge sessions and tokens)",
+    "Leia de variável de ambiente: secret: process.env.SESSION_SECRET (e troque o valor que já foi "
+    "publicado).":
+        "Read it from an environment variable: secret: process.env.SESSION_SECRET (and rotate the value "
+        "that was already published).",
     "postMessage com destino '*' (qualquer site que abrir ou embutir sua página recebe a mensagem)":
         "postMessage with target '*' (any site that opens or embeds your page receives the message)",
     "Diga o site de destino: janela.postMessage(dados, 'https://seu-dominio.com').":
@@ -5111,6 +5275,8 @@ def main() -> int:
     fail_on = [str(s).upper() for s in fail_on]
 
     only = args.only or _cfg_get(cfg, "scanners") or None
+    if only:  # aceita "--only semgrep bandit" e "--only semgrep,bandit"
+        only = [s.strip() for item in only for s in str(item).split(",") if s.strip()]
 
     if args.exclude is not None:
         excludes = args.exclude if args.exclude else list(DEFAULT_EXCLUDES)

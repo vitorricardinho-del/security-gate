@@ -3,6 +3,36 @@
 Formato baseado em [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/).
 Versões seguem [SemVer](https://semver.org/lang/pt-BR/): `MAIOR.MENOR.CORREÇÃO`.
 
+## [5.13.0] — 2026-12-07
+
+Versão guiada por um benchmark com 8 apps reais do GitHub. Detalhes em
+[docs/benchmark.md](docs/benchmark.md). Precisão dos achados que reprovam:
+67% → 98%. Recall nas falhas conhecidas: 57% → 75%. Alarmes falsos que
+reprovavam apps limpos: 21 → 0.
+
+### Adicionado
+- SG053: filtro `$where` do Mongo montado com texto (NoSQL injection).
+- SG054: `autoescape` desligado no Jinja/Swig e similares (XSS).
+- SG055: segredo de sessão/cookie/JWT fixo no código JavaScript.
+- Regra de fluxo `sg-taint-js-ssrf` também entende `needle`, `request` e `superagent`.
+- `--only` aceita vírgula: `--only semgrep,bandit`.
+
+### Corrigido (alarmes falsos)
+- SG023 ("tabela sem RLS") só vale em projeto que usa Supabase. Antes acusava
+  qualquer `create table` (SQLite, Prisma, Postgres atrás de back-end próprio).
+- Biblioteca de terceiros copiada para o projeto (jquery.js, materialize.js,
+  `vendor/`, banner `/*! Lib v1.2`, bundle minificado sem `.min`) só é checada
+  para segredo vazado, como já era com `.min.js`.
+- SG034 (`eval`) em `.html` só olha `<script>` e atributos `on...=`, não o texto
+  da página.
+- Achados do bandit e do semgrep em arquivos de teste viram LOW, como já
+  acontecia com as regras próprias (segredo vazado continua grave).
+- SG002 (`SECRET_KEY` fixa) em arquivo de teste vira LOW.
+- B324 do bandit (md5/sha1) só reprova quando a linha mexe com senha.
+- SG006 não acusa a definição `def render_template_string(...)`.
+- A pasta `env/` só é pulada quando é mesmo um virtualenv. Antes,
+  `config/env/*.js` nunca era lido.
+
 ## [5.12.0] — 2026-12-07
 
 ### Adicionado

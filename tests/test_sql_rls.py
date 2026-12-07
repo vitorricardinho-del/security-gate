@@ -6,8 +6,12 @@ from conftest import regras, rodar_custom
 import security_gate as sg
 
 
+# projeto do Supabase (sem isso, "tabela sem RLS" não se aplica: veja os testes no fim)
+SUPABASE = {"supabase/config.toml": 'project_id = "x"\n'}
+
+
 def _sql(projeto, texto, nome="schema.sql", extra=None):
-    arquivos = {nome: texto, **(extra or {})}
+    arquivos = {nome: texto, **SUPABASE, **(extra or {})}
     return rodar_custom(projeto(arquivos))
 
 
@@ -60,7 +64,7 @@ def test_ponto_e_virgula_dentro_de_texto_e_comentario(projeto):
 
 def test_gate_ignore_em_sql(projeto):
     texto = "-- gate: ignore SG023 (RLS ligado pelo painel)\ncreate table a (id int);\n"
-    raiz = projeto({"s.sql": texto})
+    raiz = projeto({"s.sql": texto, **SUPABASE})
     r = sg.run_gate(sg.ScanContext(root=str(raiz)), ["HIGH"], ["custom"])
     assert r.findings == [] and r.inline_ignored == 1
 
@@ -147,3 +151,30 @@ def test_list_rules_mostra_regras_sql(capsys):
     sg.list_rules()
     saida = capsys.readouterr().out
     assert all(r in saida for r in ("SG023", "SG024", "SG025", "SG026", "SG027"))
+
+
+# --- só em projeto do Supabase ------------------------------------------------ #
+def test_sql_sem_supabase_nao_acusa_tabela_sem_rls(projeto):
+    # SQLite do tutorial do Flask, migração do Prisma: ninguém chega com a chave anon
+    raiz = projeto({"flaskr/schema.sql": "CREATE TABLE user (id INTEGER PRIMARY KEY);\n",
+                    "app.py": "import sqlite3\n"})
+    assert rodar_custom(raiz) == []
+
+
+@pytest.mark.parametrize("sinal", [
+    {"package.json": '{"dependencies": {"@supabase/supabase-js": "^2.0.0"}}'},
+    {"requirements.txt": "supabase==2.4.0\n"},
+    {".env": "SUPABASE_URL=https://abc.supabase.co\n"},
+    {"supabase/migrations/README.md": "migrações\n"},
+    {"outra.sql": "create policy p on x for select to authenticated using (true);\n"},
+])
+def test_sinais_de_projeto_supabase(projeto, sinal):
+    raiz = projeto({"schema.sql": "create table notas (id int);\n", **sinal})
+    assert "SG023" in regras(rodar_custom(raiz))
+
+
+def test_sinal_de_supabase_fora_dos_arquivos_mudados(projeto):
+    raiz = projeto({"m/001.sql": "create table notas (id int);\n",
+                    "requirements.txt": "supabase\n"})
+    ctx = sg.ScanContext(root=str(raiz), changed=["m/001.sql"])
+    assert regras(sg.run_custom(ctx)) == {"SG023"}

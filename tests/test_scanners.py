@@ -133,3 +133,27 @@ def test_scanner_nao_instalado_e_pulado(monkeypatch, tmp_path):
     monkeypatch.setattr(sg, "tool_available", lambda nome: False)
     r = sg.run_gate(sg.ScanContext(root=str(tmp_path)), sg.DEFAULT_FAIL_ON, ["bandit", "custom"])
     assert r.ran == ["custom"] and r.skipped == ["bandit (não instalado)"]
+
+
+@pytest.mark.parametrize("codigo, sev", [
+    ("9 digest = md5(self.email.lower().encode()).hexdigest()\n", "MEDIUM"),  # Gravatar
+    ("9 hash_pass = hashlib.md5(password).hexdigest()\n", "HIGH"),            # senha
+])
+def test_bandit_md5_so_reprova_com_senha(monkeypatch, instalado, tmp_path, codigo, sev):
+    saida = {"results": [{"issue_severity": "HIGH", "issue_text": "Use of weak MD5 hash",
+                          "filename": "models.py", "line_number": 9, "test_id": "B324",
+                          "code": codigo}]}
+    monkeypatch.setattr(sg, "_run", _fake_run(json.dumps(saida)))
+    (achado,) = sg.run_bandit(sg.ScanContext(root=str(tmp_path)))
+    assert achado.severity == sev
+
+
+def test_bandit_e_semgrep_em_arquivo_de_teste_viram_low(monkeypatch, tmp_path):
+    achados = [sg.Finding("bandit", "HIGH", "debug=True", "tests/test_app.py", 3, "B201"),
+               sg.Finding("semgrep", "HIGH", "x", "app/views.py", 4, "python.x.y"),
+               sg.Finding("semgrep", "HIGH", "segredo", "tests/conf.py", 5,
+                          "generic.secrets.security.detected-private-key")]
+    monkeypatch.setattr(sg, "SCANNERS", {"falso": (None, lambda ctx: list(achados))})
+    r = sg.run_gate(sg.ScanContext(root=str(tmp_path)), ["HIGH"], None, group=False)
+    sev = {f.file: f.severity for f in r.findings}
+    assert sev == {"tests/test_app.py": "LOW", "app/views.py": "HIGH", "tests/conf.py": "HIGH"}
