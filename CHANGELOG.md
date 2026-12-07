@@ -3,6 +3,28 @@
 Formato baseado em [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/).
 Versões seguem [SemVer](https://semver.org/lang/pt-BR/): `MAIOR.MENOR.CORREÇÃO`.
 
+## [5.11.0] — 2026-12-07
+
+### Adicionado
+- `--supabase-live`: testa o RLS no Supabase de verdade, como um visitante
+  (chave anon/publishable). Só leitura: nunca grava, altera ou apaga.
+  - SG051 a chave anon lê linhas de uma tabela (HIGH; CRITICAL com
+    colunas sensíveis como email, senha, token, cpf, telefone);
+  - SG052 a chave anon lista arquivos de um bucket do Storage (MEDIUM).
+- Tabelas vêm da API do Supabase, de `.from()`/`.table()` no código e de
+  `create table` nas migrações; buckets de `storage.from()`, do SQL e da API.
+- URL e chave por `--supabase-url`/`--supabase-key`, pelas variáveis
+  `SUPABASE_URL`/`SUPABASE_ANON_KEY` ou pelo `.env*` do projeto
+  (aceita os prefixos `NEXT_PUBLIC_`, `VITE_`, `EXPO_PUBLIC_`...).
+- `[supabase] public_tables` / `public_buckets` no toml para o que é público
+  de propósito.
+- Auto-teste passo 28.
+
+### Segurança
+- Recusa a chave `service_role`/`sb_secret_` (passaria por cima do RLS).
+- Chave recusada pelo Supabase vira erro do scanner, e não um falso PASSOU.
+- Nenhum valor das linhas vai para o relatório, só nomes de coluna e contagem.
+
 ## [5.10.0] — 2026-12-07
 
 ### Adicionado

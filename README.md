@@ -409,6 +409,49 @@ outro arquivo, e o gate procura em todos (até no modo `--changed`).
 
 Arquivos de teste (`tests/`, `test_*.py`) não entram nessas regras.
 
+### Novidades da v5.11: RLS do Supabase ao vivo
+
+As regras SG023–SG027 leem as migrações `.sql`. Mas o que vale é o banco
+de verdade: uma policy criada pelo painel, ou uma migração que não foi
+aplicada, não aparece no código. Com `--supabase-live` o gate entra no seu
+projeto **como um visitante qualquer** (a chave anon, que já é pública) e
+vê o que ele consegue ler:
+
+```bash
+# pega SUPABASE_URL e SUPABASE_ANON_KEY do .env do projeto
+# (também com NEXT_PUBLIC_ / VITE_ / EXPO_PUBLIC_ na frente)
+security-gate . --supabase-live
+
+# ou passando direto
+security-gate . --supabase-live --supabase-url https://xxxx.supabase.co --supabase-key eyJ...
+```
+
+| Regra | Gravidade | O que pega |
+|---|---|---|
+| SG051 | HIGH | o visitante **lê linhas** de uma tabela. Vira **CRITICAL** se aparecem colunas sensíveis (email, senha, token, cpf, telefone, endereço...) |
+| SG052 | MEDIUM | o visitante **lista os arquivos** de um bucket do Storage |
+
+- **Só leitura.** Faz `GET` nas tabelas e lista os buckets. Nunca grava,
+  altera ou apaga. Do que volta, usa só o **nome das colunas** e a
+  **contagem**: nenhum valor das linhas aparece no relatório.
+- **Quais tabelas:** as que o próprio Supabase lista para a chave anon,
+  mais as que o projeto cita (`.from('x')`, `.table('x')`,
+  `create table` nas migrações) e os buckets (`storage.from('x')`).
+- **Chave secreta é recusada:** a `service_role` (ou `sb_secret_...`)
+  passa por cima do RLS e o teste não valeria nada.
+- **Chave errada vira erro**, não "PASSOU": sem isso, tudo pareceria
+  bloqueado.
+- Tabela pública de propósito (ex: `posts` de um blog)? No
+  `security_gate.toml`:
+
+```toml
+[supabase]
+public_tables = ["posts"]
+public_buckets = ["avatars"]
+```
+
+Sem `--supabase-live` o gate não acessa a rede.
+
 ### Novidades da v5.10: fluxo de dado (taint) no semgrep
 
 As regras próprias leem linha por linha. Agora o gate também passa ao

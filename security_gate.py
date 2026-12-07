@@ -75,7 +75,7 @@ from pathlib import Path
 from collections.abc import Callable
 from urllib.parse import quote
 
-__version__ = "5.10.0"
+__version__ = "5.11.0"
 
 # --------------------------------------------------------------------------- #
 # Saída em UTF-8 (evita erro de símbolos no terminal do Windows)
@@ -186,6 +186,9 @@ class ScanContext:
     timeout: int = DEFAULT_TIMEOUT
     gitignored: set[str] | None = None  # caminhos que o .gitignore ignora (None = não filtra)
     semgrep_taint: bool = True          # semgrep roda também as regras de fluxo de dado
+    supabase_url: str = ""              # --supabase-live: projeto a testar ao vivo
+    supabase_key: str = ""              # chave anon/publishable (pública)
+    supabase_public: set[str] = field(default_factory=set)  # tabelas/buckets públicos de propósito
 
     def changed_abs(self, exts: set[str] | None = None) -> list[str]:
         """Arquivos alterados (caminho completo), filtrando por extensão."""
@@ -647,6 +650,8 @@ RULE_INFO.update({
     "SG048": ("HIGH", "GitHub Actions: texto de PR/issue dentro de run: (injeção de comando)"),
     "SG049": ("MEDIUM", "GitHub Actions: action de terceiro sem hash de commit"),
     "SG050": ("MEDIUM", "GitHub Actions: permissions: write-all"),
+    "SG051": ("HIGH", "Supabase ao vivo: visitante (chave anon) lê a tabela (CRITICAL se tem dado sensível)"),
+    "SG052": ("MEDIUM", "Supabase ao vivo: visitante (chave anon) lista os arquivos do bucket"),
 })
 
 # Ouvinte de mensagens entre janelas (iframe/popup). 'self.addEventListener' é de Worker.
@@ -2069,6 +2074,190 @@ def parse_semgrep_json(data: dict) -> list[Finding]:
     return findings
 
 
+# =========================================================================== #
+# Supabase ao vivo: o que um visitante (chave anon) consegue ler de verdade
+# =========================================================================== #
+# Só LEITURA: GET nas tabelas e listagem dos buckets. Nunca grava, apaga ou
+# altera nada. Do que volta, guarda só os nomes das colunas e a contagem de
+# linhas — nenhum valor sai no relatório.
+SUPABASE_LIVE_TIMEOUT = 15  # segundos por requisição
+SUPABASE_MAX_TABELAS = 300
+
+_SB_ENV_URL = re.compile(r"(?i)^(?:\w+_)?SUPABASE_URL$")
+_SB_ENV_KEY = re.compile(r"(?i)^(?:\w+_)?SUPABASE_(?:ANON|PUBLISHABLE)_KEY$")
+_SB_FROM = re.compile(r"""(\bstorage\s*)?\.\s*from_?\(\s*['"`]([\w.-]+)['"`]\s*\)""")
+_SB_TABLE_PY = re.compile(r"""\.table\(\s*['"]([\w.-]+)['"]\s*\)""")
+_SB_CREATE_TABLE = re.compile(r"""(?i)\bcreate\s+table\s+(?:if\s+not\s+exists\s+)?"""
+                              r"""(?:"?(\w+)"?\.)?"?(\w+)"?""")
+_SB_BUCKET_SQL = re.compile(r"""(?i)insert\s+into\s+storage\.buckets\s*\([^)]*\)\s*values\s*"""
+                            r"""\(\s*'([\w.-]+)'""")
+# colunas que, se o visitante consegue ler, o problema é grave
+_SB_COLUNA_SENSIVEL = re.compile(
+    r"(?i)e?mail|senha|password|passwd|hash|token|secret|segredo|api_?key|cpf|cnpj|\brg\b"
+    r"|phone|telefone|celular|whatsapp|endereco|address|cep|birth|nascimento|card|cartao"
+    r"|salario|salary|ssn|iban|pix")
+
+
+def supabase_env_do_projeto(root: str) -> tuple[str, str]:
+    """Procura SUPABASE_URL e a chave anon/publishable nos .env do projeto."""
+    url = chave = ""
+    for p in sorted(Path(root).glob(".env*")):
+        if not p.is_file():
+            continue
+        try:
+            linhas = p.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            continue
+        for linha in linhas:
+            nome, igual, valor = linha.strip().removeprefix("export ").partition("=")
+            if not igual:
+                continue
+            nome, valor = nome.strip(), valor.strip().strip("'\"")
+            if not url and _SB_ENV_URL.match(nome) and valor.startswith("http"):
+                url = valor
+            elif not chave and _SB_ENV_KEY.match(nome) and valor:
+                chave = valor
+    return url, chave
+
+
+def supabase_tipo_chave(chave: str) -> str:
+    """'anon', 'service_role', 'publishable', 'secret' ou '' (não reconhecida)."""
+    if chave.startswith("sb_publishable_"):
+        return "publishable"
+    if chave.startswith("sb_secret_"):
+        return "secret"
+    return _jwt_role(chave) if chave.startswith("eyJ") else ""
+
+
+def supabase_nomes_no_projeto(ctx: "ScanContext") -> tuple[set[str], set[str]]:
+    """Tabelas e buckets que o código e as migrações SQL citam."""
+    tabelas, buckets = set(), set()
+    for p in _iter_project_files(ctx.root, ctx.excludes):
+        ext = p.suffix.lower()
+        if ext not in PY_EXT | JS_EXT | SQL_EXT:
+            continue
+        try:
+            texto = p.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        if ext in SQL_EXT:
+            for schema, nome in _SB_CREATE_TABLE.findall(texto):
+                if (schema or "public").lower() == "public":
+                    tabelas.add(nome)
+            buckets.update(_SB_BUCKET_SQL.findall(texto))
+            continue
+        for storage, nome in _SB_FROM.findall(texto):
+            (buckets if storage else tabelas).add(nome)
+        if ext in PY_EXT:
+            tabelas.update(_SB_TABLE_PY.findall(texto))
+    return tabelas, buckets
+
+
+def _supabase_http(metodo: str, url: str, chave: str, corpo: dict | None = None,
+                   extra: dict | None = None) -> tuple[int, dict, object]:
+    """Uma requisição à API do Supabase. Devolve (status, cabeçalhos, json ou None)."""
+    import urllib.error
+    import urllib.request
+
+    cab = {"apikey": chave, "Accept": "application/json", "User-Agent": "security-gate"}
+    if chave.startswith("eyJ"):
+        cab["Authorization"] = f"Bearer {chave}"
+    dados = None
+    if corpo is not None:
+        dados = json.dumps(corpo).encode()
+        cab["Content-Type"] = "application/json"
+    cab.update(extra or {})
+    req = urllib.request.Request(url, data=dados, headers=cab, method=metodo)
+    try:
+        with urllib.request.urlopen(req, timeout=SUPABASE_LIVE_TIMEOUT) as r:  # noqa: S310
+            status, headers, bruto = r.status, dict(r.headers), r.read()
+    except urllib.error.HTTPError as e:
+        status, headers, bruto = e.code, dict(e.headers or {}), e.read() or b""
+    try:
+        return status, headers, json.loads(bruto) if bruto else None
+    except ValueError:
+        return status, headers, None
+
+
+def _supabase_total(headers: dict, linhas: list) -> int:
+    """Content-Range: 0-2/57 -> 57 (o total que o visitante enxerga)."""
+    faixa = next((v for k, v in headers.items() if k.lower() == "content-range"), "")
+    total = faixa.rsplit("/", 1)[-1]
+    return int(total) if total.isdigit() else len(linhas)
+
+
+def run_supabase_live(ctx: "ScanContext") -> list[Finding]:
+    url, chave = ctx.supabase_url.rstrip("/"), ctx.supabase_key
+    if not url or not chave:
+        raise ScannerSkip("falta SUPABASE_URL ou a chave anon (veja --supabase-url / SUPABASE_ANON_KEY)")
+    if not (url.startswith("https://") or re.match(r"http://(localhost|127\.0\.0\.1)(:\d+)?$", url)):
+        raise ScannerError(f"URL do Supabase precisa ser https:// (recebi {url})")
+    tipo = supabase_tipo_chave(chave)
+    if tipo in ("service_role", "secret"):
+        raise ScannerError("essa é a chave secreta (service_role), que passa por cima do RLS: "
+                           "o teste não vale nada com ela. Use a chave anon/publishable.")
+
+    tabelas, buckets = supabase_nomes_no_projeto(ctx)
+    # o próprio Supabase lista as tabelas expostas (quando deixa)
+    status, _, spec = _supabase_http("GET", f"{url}/rest/v1/", chave)
+    if status == 200 and isinstance(spec, dict):
+        for caminho in (spec.get("paths") or {}):
+            nome = caminho.strip("/")
+            if nome and not nome.startswith("rpc/") and "/" not in nome:
+                tabelas.add(nome)
+    elif status in (401, 403) and ("api key" in json.dumps(spec).lower()
+                                   or tipo not in ("anon", "publishable")):
+        # chave errada: sem isto tudo pareceria "bloqueado" e o gate passaria à toa
+        raise ScannerError(f"o Supabase recusou a chave (HTTP {status}): confira a chave anon "
+                           f"e se ela é deste projeto ({url})")
+    status_b, _, lista = _supabase_http("GET", f"{url}/storage/v1/bucket", chave)
+    if status_b == 200 and isinstance(lista, list):
+        buckets.update(str(b.get("id") or b.get("name")) for b in lista if isinstance(b, dict))
+
+    if not tabelas and not buckets:
+        raise ScannerSkip("nenhuma tabela ou bucket encontrado (nem no código, nem na API)")
+
+    achados: list[Finding] = []
+    for tabela in sorted(tabelas)[:SUPABASE_MAX_TABELAS]:
+        if tabela in ctx.supabase_public:
+            continue
+        status, headers, linhas = _supabase_http(
+            "GET", f"{url}/rest/v1/{quote(tabela)}?select=*&limit=3", chave,
+            extra={"Prefer": "count=exact"})
+        if status != 200 or not isinstance(linhas, list) or not linhas:
+            continue  # bloqueado pelo RLS, vazio para o visitante, ou não existe
+        colunas = sorted({c for linha in linhas if isinstance(linha, dict) for c in linha})
+        sensiveis = [c for c in colunas if _SB_COLUNA_SENSIVEL.search(c)]
+        total = _supabase_total(headers, linhas)
+        msg = (f"Qualquer visitante (chave anon) lê a tabela '{tabela}': "
+               f"{total} linha(s) visíveis, colunas: {', '.join(colunas[:12])}"
+               + ("..." if len(colunas) > 12 else ""))
+        if sensiveis:
+            msg += f". Inclui dados sensíveis: {', '.join(sensiveis[:6])}"
+        achados.append(Finding(
+            tool="supabase-live", severity="CRITICAL" if sensiveis else "HIGH", message=msg,
+            file=f"(supabase) tabela {tabela}", rule="SG051",
+            fix=(f"Ligue o RLS (alter table {tabela} enable row level security) e crie policies "
+                 f"só para quem pode ler (ex: using (auth.uid() = user_id)). Se a tabela é "
+                 f"pública de propósito, ponha em [supabase] public_tables no security_gate.toml."),
+        ))
+    for bucket in sorted(b for b in buckets if b and b not in ctx.supabase_public):
+        status, _, arquivos = _supabase_http(
+            "POST", f"{url}/storage/v1/object/list/{quote(bucket)}", chave,
+            corpo={"prefix": "", "limit": 5, "offset": 0})
+        if status != 200 or not isinstance(arquivos, list) or not arquivos:
+            continue
+        achados.append(Finding(
+            tool="supabase-live", severity="MEDIUM",
+            message=f"Qualquer visitante (chave anon) lista os arquivos do bucket '{bucket}'",
+            file=f"(supabase) bucket {bucket}", rule="SG052",
+            fix=("Restrinja a policy de select em storage.objects (ex: só o dono: "
+                 "(storage.foldername(name))[1] = auth.uid()::text). Se o bucket é público "
+                 "de propósito, ponha em [supabase] public_buckets no security_gate.toml."),
+        ))
+    return achados
+
+
 # nome -> (binário no PATH ou None se embutido, função runner)
 SCANNERS: dict[str, tuple[str | None, Callable[[ScanContext], list[Finding]]]] = {
     "custom": (None, run_custom),
@@ -3348,6 +3537,16 @@ ignore = []
 [custom]
 # Desligar regras próprias específicas (veja: python security_gate.py --list-rules)
 disable = []
+
+[supabase]
+# Teste ao vivo (só com --supabase-live): o gate entra no seu projeto como
+# um visitante qualquer, com a chave anon, e vê o que consegue LER.
+# Não grava nada. A URL e a chave também podem vir do .env do projeto
+# (SUPABASE_URL e SUPABASE_ANON_KEY, com ou sem NEXT_PUBLIC_/VITE_).
+# url = "https://xxxx.supabase.co"
+# Tabelas e buckets que são públicos de propósito (não viram achado)
+public_tables = []
+public_buckets = []
 """
 
 
@@ -3779,6 +3978,22 @@ def _self_test_body() -> int:
     assert issue_category(lido[0]) == "sql-injection"
     ok("27: semgrep: regras de fluxo de dado bem formadas e id curto no relatório")
 
+    # --- Supabase ao vivo: chave e nomes (sem rede) ------------------------ #
+    with tempfile.TemporaryDirectory() as tmp:
+        t = Path(tmp)
+        (t / "app.js").write_text("supabase.from('posts');\nsupabase.storage.from('fotos');\n",
+                                  encoding="utf-8")
+        (t / "001.sql").write_text("create table perfis (id int);\n", encoding="utf-8")
+        tabelas, buckets = supabase_nomes_no_projeto(ScanContext(root=str(t)))
+        assert (tabelas, buckets) == ({"posts", "perfis"}, {"fotos"}), (tabelas, buckets)
+        try:
+            run_supabase_live(ScanContext(root=str(t), supabase_url="https://x.supabase.co",
+                                          supabase_key="sb_secret_x"))
+            raise AssertionError("aceitou a chave secreta")
+        except ScannerError:
+            pass
+    ok("28: Supabase ao vivo: acha tabelas/buckets no projeto e recusa a chave secreta")
+
     print(f"\n{C.GREEN}Todos os testes passaram.{C.END}")
     return 0
 
@@ -3841,6 +4056,13 @@ def main() -> int:
                         help=f"não ler o {CONFIG_NAME}")
     parser.add_argument("--init-config", action="store_true",
                         help=f"cria um {CONFIG_NAME} de exemplo na pasta do projeto")
+    parser.add_argument("--supabase-live", action="store_true",
+                        help="testa o Supabase de verdade com a chave anon: quais tabelas e buckets "
+                             "um visitante consegue ler (só leitura)")
+    parser.add_argument("--supabase-url", metavar="URL",
+                        help="URL do projeto (padrão: SUPABASE_URL do ambiente ou do .env)")
+    parser.add_argument("--supabase-key", metavar="CHAVE",
+                        help="chave anon/publishable (padrão: SUPABASE_ANON_KEY do ambiente ou do .env)")
     parser.add_argument("--no-taint", action="store_true",
                         help="o semgrep não roda as regras de fluxo de dado do gate")
     parser.add_argument("--export-semgrep-rules", metavar="ARQUIVO",
@@ -3928,6 +4150,22 @@ def main() -> int:
 
     taint = not args.no_taint and bool(_cfg_get(cfg, "semgrep_taint", True))
     ctx = ScanContext(root=str(alvo), excludes=excludes, timeout=timeout, semgrep_taint=taint)
+
+    # --- Supabase ao vivo (só quando pedido) -------------------------------- #
+    if args.supabase_live:
+        sb_cfg = cfg.get("supabase") or {}
+        env_url, env_chave = supabase_env_do_projeto(str(alvo))
+        ctx.supabase_url = (args.supabase_url or os.environ.get("SUPABASE_URL")
+                            or sb_cfg.get("url") or env_url or "")
+        ctx.supabase_key = (args.supabase_key or os.environ.get("SUPABASE_ANON_KEY")
+                            or env_chave or "")
+        ctx.supabase_public = {str(x) for x in (list(sb_cfg.get("public_tables") or [])
+                                                + list(sb_cfg.get("public_buckets") or []))}
+        SCANNERS["supabase-live"] = (None, run_supabase_live)
+        if only and "supabase-live" not in only:
+            only = [*only, "supabase-live"]
+        if ctx.supabase_url:
+            log(f"{C.GRAY}[gate] Supabase ao vivo: {ctx.supabase_url} (só leitura, chave anon){C.END}")
     if not args.no_gitignore and bool(_cfg_get(cfg, "gitignore", True)):
         ctx.gitignored = git_ignored_paths(str(alvo))
 
