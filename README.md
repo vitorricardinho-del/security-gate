@@ -15,6 +15,12 @@ parar um pipeline ou um loop de correção com IA). Se passar, sai com **0**.
 > É uma triagem forte de segurança — pega falhas conhecidas. Não é uma garantia
 > absoluta; continue revisando o que importa.
 
+> **English:** Security Gate runs several security scanners on a project,
+> merges the results and decides **PASSED** or **FAILED** (exit code 1 on
+> failure). Use `--lang en` (or `SECURITY_GATE_LANG=en`, or `lang = "en"` in
+> `security_gate.toml`) for English messages, reports and hints:
+> `pip install "security-gate[scanners]"` then `security-gate . --lang en`.
+
 ## Instalação rápida
 
 ```bash
@@ -408,6 +414,27 @@ outro arquivo, e o gate procura em todos (até no modo `--changed`).
 | SG030 | app sem **cabeçalhos de segurança** (CSP / `X-Frame-Options`). É `LOW`: avisa, mas não reprova. Vale `flask-talisman`, `after_request` ou `<meta>` de CSP no template. |
 
 Arquivos de teste (`tests/`, `test_*.py`) não entram nessas regras.
+
+### Novidades da v5.12: mensagens em inglês (`--lang en`)
+
+```bash
+security-gate . --lang en                  # tudo em inglês
+SECURITY_GATE_LANG=en security-gate .      # pela variável de ambiente
+security-gate . --init-config --lang en    # security_gate.toml em inglês (lang = "en")
+security-gate . --init-ci --lang en        # workflow do GitHub em inglês
+```
+
+Fica em inglês: o relatório no terminal, o Markdown, o HTML, o SARIF, o
+texto para a IA, a mensagem e a dica de **cada regra**, os avisos e o
+`--help`. O português continua o padrão, e a saída em português não mudou.
+
+- Ordem: `--lang` > `SECURITY_GATE_LANG` > `lang` no toml > português.
+- O baseline não depende do idioma: o criado em português vale rodando
+  em inglês.
+- No JSON, o campo novo `result` (`PASSED`/`FAILED`) vem sempre em inglês.
+  O `resultado` continua igual.
+- As mensagens dos scanners externos (bandit, semgrep, pip-audit...) já vêm
+  em inglês deles.
 
 ### Novidades da v5.11: RLS do Supabase ao vivo
 

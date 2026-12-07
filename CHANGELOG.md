@@ -3,6 +3,29 @@
 Formato baseado em [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/).
 Versões seguem [SemVer](https://semver.org/lang/pt-BR/): `MAIOR.MENOR.CORREÇÃO`.
 
+## [5.12.0] — 2026-12-07
+
+### Adicionado
+- `--lang en`: tudo em inglês. Isso inclui o relatório no terminal,
+  Markdown, HTML, SARIF, o texto para a IA, a mensagem e a dica de cada
+  regra (próprias, fluxo de dado e Supabase ao vivo), avisos, erros e
+  a ajuda (`--help`).
+- Também por `SECURITY_GATE_LANG=en` ou `lang = "en"` no `security_gate.toml`.
+  Ordem: linha de comando > variável > toml > português.
+- `--init-config` e `--init-ci` com `--lang en` criam os arquivos em inglês
+  (o workflow já roda o gate com `--lang en`).
+- JSON: campos `result` (`PASSED`/`FAILED`) e `idioma`. Os campos antigos
+  continuam iguais.
+- Auto-teste passo 29.
+
+### Notas
+- O português continua o padrão e a saída em português não mudou.
+- A tradução é feita no fim, depois do baseline: um baseline criado em
+  português continua valendo rodando em inglês (e o contrário).
+- Teste automático confere que todo texto tem tradução, com os mesmos
+  `{campos}`, e que não sobra tradução sem uso.
+- O auto-teste (`--self-test`) continua em português.
+
 ## [5.11.0] — 2026-12-07
 
 ### Adicionado

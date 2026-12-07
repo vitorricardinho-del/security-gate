@@ -75,7 +75,7 @@ from pathlib import Path
 from collections.abc import Callable
 from urllib.parse import quote
 
-__version__ = "5.11.0"
+__version__ = "5.12.0"
 
 # --------------------------------------------------------------------------- #
 # Saída em UTF-8 (evita erro de símbolos no terminal do Windows)
@@ -130,6 +130,72 @@ if not sys.stdout.isatty():
 _QUIET = False
 # Regras próprias desligadas (vem do [custom] disable do .toml)
 _CUSTOM_DISABLED: set[str] = set()
+
+
+# --------------------------------------------------------------------------- #
+# Idioma: português (padrão) ou inglês (--lang en)
+# --------------------------------------------------------------------------- #
+# O texto original fica em português no código; a tradução está em _EN
+# (perto do fim do arquivo), com o texto em português como chave.
+#   T("texto {x}", x=1)  -> traduz na hora (tela, relatórios, ajuda)
+#   M("texto {x}", x=1)  -> mensagem de achado: continua em português até o
+#                           fim do run_gate (o baseline usa o texto original)
+#                           e só então vira inglês (traduzir_achados).
+LANGS = ("pt", "en")
+_LANG = "pt"
+
+
+def set_lang(lang: str) -> None:
+    global _LANG
+    _LANG = lang if lang in LANGS else "pt"
+
+
+def _en(texto: str) -> str:
+    return _EN.get(texto, texto) if _LANG == "en" else texto
+
+
+def T(texto: str, **kw) -> str:
+    """Texto de tela no idioma escolhido."""
+    t = _en(texto)
+    return t.format(**kw) if kw else t
+
+
+class Texto(str):
+    """Mensagem de achado em português que lembra como traduzir cada pedaço."""
+    partes: tuple = ()
+
+    def __add__(self, outro: str) -> "Texto":
+        return _texto(str(self) + str(outro), _partes(self) + _partes(outro))
+
+    def __radd__(self, outro: str) -> "Texto":
+        return _texto(str(outro) + str(self), _partes(outro) + _partes(self))
+
+    def __reduce__(self):  # copy/asdict/pickle viram str comum
+        return (str, (str(self),))
+
+    def traduzido(self) -> str:
+        return "".join(_en(k).format(**kw) if kw else _en(k) for k, kw in self.partes)
+
+
+def _partes(s: str) -> tuple:
+    return s.partes if isinstance(s, Texto) else ((str(s), {}),)
+
+
+def _texto(valor: str, partes: tuple) -> Texto:
+    t = Texto(valor)
+    t.partes = partes
+    return t
+
+
+def M(texto: str, **kw) -> Texto:
+    """Mensagem/dica de achado: português agora, traduzida no fim do run_gate."""
+    return _texto(texto.format(**kw) if kw else texto, ((texto, kw),))
+
+
+def traduzir(s: str) -> str:
+    if _LANG == "pt" or not s:
+        return str(s)
+    return s.traduzido() if isinstance(s, Texto) else _en(s)
 
 
 def log(msg: str) -> None:
@@ -236,7 +302,7 @@ def _erro_curto(cp: subprocess.CompletedProcess) -> str:
     boa = re.sub(r"^(ERROR|WARNING):[\w.]+:\s*", "", boa)
     boa = re.sub(r"^internal pip failure:\s*(ERROR:\s*)?", "", boa)
     boa = boa if len(boa) <= 200 else boa[:197] + "..."
-    return f"saiu com código {cp.returncode}" + (f": {boa}" if boa else "")
+    return T("saiu com código {codigo}", codigo=cp.returncode) + (f": {boa}" if boa else "")
 
 
 def _json_do_scanner(cp: subprocess.CompletedProcess):
@@ -694,8 +760,8 @@ def _check_front_file(texto: str, rel: str, ext: str) -> list[Finding]:
                 continue
             achados.append(Finding(
                 tool="custom", severity="MEDIUM", rule="SG038",
-                message=f"Script de CDN sem integrity (SRI): {url[:80]} (se o CDN for "
-                        "invadido, o script falso roda no seu site)",
+                message=M("Script de CDN sem integrity (SRI): {url} (se o CDN for "
+                          "invadido, o script falso roda no seu site)", url=url[:80]),
                 file=rel, line=sem_coment.count("\n", 0, m.start()) + 1,
                 fix="Fixe a versão na URL e adicione integrity=\"sha384-...\" "
                     "crossorigin=\"anonymous\" (o hash está no site do CDN, ex.: srihash.org), "
@@ -767,8 +833,8 @@ def _check_dockerfile(texto: str, rel: str) -> list[Finding]:
                     and (sem_tag or imagem.endswith(":latest"))
                     and "SG045" not in _CUSTOM_DISABLED):
                 achados.append(_achado(
-                    "SG045", "LOW", f"Imagem base sem versão fixa ({imagem}): cada build pode "
-                    "trazer uma imagem diferente", rel, n,
+                    "SG045", "LOW", M("Imagem base sem versão fixa ({imagem}): cada build pode "
+                                      "trazer uma imagem diferente", imagem=imagem), rel, n,
                     "Fixe a versão: FROM python:3.12-slim (ou pelo digest @sha256:...)."))
         elif instr == "USER":
             usuario = args.split()[0] if args.split() else ""
@@ -777,8 +843,9 @@ def _check_dockerfile(texto: str, rel: str) -> list[Finding]:
                           args)
             if m:
                 achados.append(_achado(
-                    "SG043", "HIGH", f"Segredo fixo no Dockerfile ({instr} {m.group(1)}): fica "
-                    "gravado na imagem e qualquer um com a imagem lê", rel, n,
+                    "SG043", "HIGH", M("Segredo fixo no Dockerfile ({instr} {nome}): fica "
+                                       "gravado na imagem e qualquer um com a imagem lê",
+                                       instr=instr, nome=m.group(1)), rel, n,
                     "Passe na hora de rodar (docker run -e / secrets do serviço) ou no build "
                     "com RUN --mount=type=secret."))
         elif instr == "RUN" and CURL_PIPE_SH_RE.search(args) and "SG044" not in _CUSTOM_DISABLED:
@@ -815,7 +882,8 @@ def _check_compose(texto: str, rel: str) -> list[Finding]:
         m = segredo.search(linha)
         if m and "SG043" not in _CUSTOM_DISABLED:
             achados.append(_achado(
-                "SG043", "MEDIUM", f"Senha/segredo fixo no docker-compose ({m.group(1)})",
+                "SG043", "MEDIUM", M("Senha/segredo fixo no docker-compose ({nome})",
+                                     nome=m.group(1)),
                 rel, n, "Use variável: SENHA: ${SENHA} e deixe o valor no .env (fora do git)."))
     return achados
 
@@ -854,9 +922,10 @@ def _check_workflow(texto: str, rel: str) -> list[Finding]:
                 and not re.fullmatch(r"[0-9a-f]{40}", u.group(3))
                 and not s.startswith("#") and "SG049" not in _CUSTOM_DISABLED):
             achados.append(_achado(
-                "SG049", "MEDIUM", f"Action de terceiro presa por etiqueta, não por commit "
-                f"({u.group(1)}/{u.group(2)}@{u.group(3)}): se a conta do autor for invadida, "
-                "a etiqueta passa a apontar para código malicioso", rel, n,
+                "SG049", "MEDIUM", M("Action de terceiro presa por etiqueta, não por commit "
+                                     "({acao}): se a conta do autor for invadida, a etiqueta "
+                                     "passa a apontar para código malicioso",
+                                     acao=f"{u.group(1)}/{u.group(2)}@{u.group(3)}"), rel, n,
                 "Use o hash do commit: uses: dono/action@<sha de 40 letras>  # v1.2.3 "
                 "(o Dependabot atualiza)."))
         if (re.search(r"^\s*permissions:\s*write-all\b", linha)
@@ -1274,18 +1343,19 @@ def _check_sql(texto: str, rel: str, rls_ligado: set[tuple[str, str]]) -> list[F
                     and chave not in vistas):
                 vistas.add(chave)
                 add("SG023", linha,
-                    f"Tabela '{chave[1]}' sem RLS: com a chave anon, qualquer pessoa lê e "
-                    f"altera os dados dela",
-                    f"Logo depois do create table: alter table {chave[1]} enable row level "
-                    f"security; e crie policies só para o que cada usuário pode ver. "
-                    f"(Se você já ligou o RLS pelo painel, marque: -- gate: ignore SG023)")
+                    M("Tabela '{tabela}' sem RLS: com a chave anon, qualquer pessoa lê e "
+                      "altera os dados dela", tabela=chave[1]),
+                    M("Logo depois do create table: alter table {tabela} enable row level "
+                      "security; e crie policies só para o que cada usuário pode ver. "
+                      "(Se você já ligou o RLS pelo painel, marque: -- gate: ignore SG023)",
+                      tabela=chave[1]))
             continue
 
         m = SQL_ALTER_TABLE_RE.match(cmd)
         if m and "disable row level security" in cmd:
             add("SG024", linha,
-                f"RLS desligado na tabela '{_sql_nome(m.group(1), m.group(2))[1]}' "
-                f"(fica aberta para a chave anon)",
+                M("RLS desligado na tabela '{tabela}' (fica aberta para a chave anon)",
+                  tabela=_sql_nome(m.group(1), m.group(2))[1]),
                 "Remova o 'disable row level security' e crie policies para o acesso necessário.")
             continue
 
@@ -1303,20 +1373,20 @@ def _check_sql(texto: str, rel: str, rls_ligado: set[tuple[str, str]]) -> list[F
             if papeis & {"anon", "public"}:
                 if escreve:
                     add("SG025", linha,
-                        f"Policy em '{tabela}' deixa QUALQUER visitante gravar/alterar ({comando}) "
-                        f"— using/with check (true)",
+                        M("Policy em '{tabela}' deixa QUALQUER visitante gravar/alterar "
+                          "({comando}) — using/with check (true)", tabela=tabela, comando=comando),
                         "Troque (true) por uma condição, por exemplo: using (auth.uid() = "
                         "user_id) e use 'to authenticated'.")
                 else:
                     add("SG025", linha,
-                        f"Policy em '{tabela}' deixa qualquer visitante ler TODAS as linhas "
-                        f"(using (true))",
+                        M("Policy em '{tabela}' deixa qualquer visitante ler TODAS as linhas "
+                          "(using (true))", tabela=tabela),
                         "Se a tabela não é pública de propósito, use: to authenticated using "
                         "(auth.uid() = user_id).", sev="MEDIUM")
             elif "authenticated" in papeis and escreve:
                 add("SG025", linha,
-                    f"Policy em '{tabela}' deixa qualquer usuário logado alterar ({comando}) "
-                    f"os dados de TODOS",
+                    M("Policy em '{tabela}' deixa qualquer usuário logado alterar ({comando}) "
+                      "os dados de TODOS", tabela=tabela, comando=comando),
                     "Limite ao dono da linha: using (auth.uid() = user_id) with check "
                     "(auth.uid() = user_id).", sev="MEDIUM")
             continue
@@ -1439,8 +1509,9 @@ def _check_flask_project(pys: list[tuple[str, str]], outros: str) -> list[Findin
     if escrita and SESSAO_RE.search(tudo) and not CSRF_RE.search(tudo):
         rel, n = app_loc or escrita[0]
         add("SG028", rel, n,
-            f"{len(escrita)} rota(s) POST/PUT/DELETE usam login por sessão (cookie) e não há "
-            f"proteção CSRF: outro site pode fazer o navegador do usuário logado enviar ações",
+            M("{n} rota(s) POST/PUT/DELETE usam login por sessão (cookie) e não há "
+              "proteção CSRF: outro site pode fazer o navegador do usuário logado enviar ações",
+              n=len(escrita)),
             "pip install flask-wtf e: from flask_wtf.csrf import CSRFProtect; CSRFProtect(app) "
             "(e {{ csrf_token() }} nos formulários). Mínimo: "
             "app.config['SESSION_COOKIE_SAMESITE'] = 'Lax'.")
@@ -1448,8 +1519,8 @@ def _check_flask_project(pys: list[tuple[str, str]], outros: str) -> list[Findin
     if not LIMITE_PROJETO_RE.search(tudo):
         for rel, n, rota in logins:
             add("SG029", rel, n,
-                f"Rota de login '{rota}' sem limite de tentativas (permite testar senhas "
-                f"sem parar)",
+                M("Rota de login '{rota}' sem limite de tentativas (permite testar senhas "
+                  "sem parar)", rota=rota),
                 "pip install flask-limiter e: limiter = Limiter(get_remote_address, app=app); "
                 "@limiter.limit('5 per minute') na rota de login.")
 
@@ -1613,7 +1684,7 @@ def run_custom(ctx: ScanContext) -> list[Finding]:
     for f in findings:
         if (f.rule not in _REGRAS_DE_SEGREDO and f.severity != "LOW"
                 and _eh_arquivo_de_teste(f.file)):
-            f.message += f" [arquivo de teste: era {f.severity}]"
+            f.message += M(" [arquivo de teste: era {sev}]", sev=f.severity)
             f.severity = "LOW"
 
     checar_gitignore = ctx.changed is None or any(
@@ -1630,7 +1701,7 @@ def run_bandit(ctx: ScanContext) -> list[Finding]:
     if ctx.changed is not None:
         alvos = ctx.changed_abs(PY_EXT)
         if not alvos:
-            raise ScannerSkip("nenhum arquivo .py mudou")
+            raise ScannerSkip(T("nenhum arquivo .py mudou"))
         cmd = ["bandit", "-f", "json", "-q", *alvos]
     else:
         cmd = ["bandit", "-r", ctx.root, "-f", "json", "-q"]
@@ -1657,10 +1728,10 @@ def run_bandit(ctx: ScanContext) -> list[Finding]:
 
 def run_pip_audit(ctx: ScanContext) -> list[Finding]:
     if not ctx.deps_changed():
-        raise ScannerSkip("nenhuma dependência mudou")
+        raise ScannerSkip(T("nenhuma dependência mudou"))
     req = Path(ctx.root) / "requirements.txt"
     if ctx.changed is not None and not req.exists():
-        raise ScannerSkip("sem requirements.txt para auditar")
+        raise ScannerSkip(T("sem requirements.txt para auditar"))
     cmd = (["pip-audit", "-r", str(req), "-f", "json"] if req.exists()
            else ["pip-audit", "-f", "json"])
     cp = _run(cmd, ctx.timeout)
@@ -1670,8 +1741,9 @@ def run_pip_audit(ctx: ScanContext) -> list[Finding]:
     except ScannerError as e:
         if "conflicting dependencies" in (cp.stderr or "") + (cp.stdout or ""):
             raise ScannerError(
-                f"{str(e).replace(str(req), 'requirements.txt')} — o requirements.txt tem versões que não instalam juntas; o pip-audit "
-                f"precisa instalar para auditar (o osv-scanner audita sem instalar)") from None
+                str(e).replace(str(req), 'requirements.txt')
+                + T(" — o requirements.txt tem versões que não instalam juntas; o pip-audit "
+                    "precisa instalar para auditar (o osv-scanner audita sem instalar)")) from None
         raise
     deps = data.get("dependencies", []) if isinstance(data, dict) else data
     cache: dict = {}
@@ -1683,16 +1755,17 @@ def run_pip_audit(ctx: ScanContext) -> list[Finding]:
             vid = vuln.get("id", "vuln")
             versoes = vuln.get("fix_versions", []) or []
             fixv = ", ".join(versoes)
-            msg = f"{name} {versao}: {vid} — dependência vulnerável"
+            msg = M("{pacote} {versao}: {vid} — dependência vulnerável",
+                    pacote=name, versao=versao, vid=vid)
             if indireta:
-                msg += " (indireta)"
+                msg += M(" (indireta)")
             if fixv:
-                msg += f" (corrigido em {fixv})"
+                msg += M(" (corrigido em {versoes})", versoes=fixv)
             findings.append(Finding(
                 tool="pip-audit", severity="HIGH", message=msg,
                 file="requirements.txt" if req.exists() else "(ambiente)",
                 line=linha, rule=vid,
-                fix=f"Atualize {name} para {fixv}." if fixv else "",
+                fix=M("Atualize {pacote} para {versao}.", pacote=name, versao=fixv) if fixv else "",
                 package=name, aliases=[vid, *(vuln.get("aliases") or [])],
                 fix_version=min(versoes, key=_ver_key) if versoes else "",
                 indirect=indireta,
@@ -1750,18 +1823,20 @@ def parse_osv_json(data: dict, excludes: list[str]) -> list[Finding]:
                 corrigidas = [c for c in (_osv_fixed(vulns.get(i, {}) or {}, nome, versao)
                                           for i in ids) if c]
                 fixv = max(corrigidas, key=_ver_key) if corrigidas else ""
-                msg = f"{nome} {versao} ({eco}): {principal}"
+                msg = Texto(f"{nome} {versao} ({eco}): {principal}")
+                msg.partes = ((str(msg), {}),)
                 if indireta:
-                    msg += " (indireta)"
+                    msg += M(" (indireta)")
                 if resumo:
                     msg += f" — {resumo}"
                 if fixv:
-                    dica = f"Atualize {nome} para {fixv} ou mais nova."
+                    dica = M("Atualize {pacote} para {versao} ou mais nova.", pacote=nome, versao=fixv)
                 else:
-                    dica = f"Atualize {nome} para uma versão corrigida."
+                    dica = M("Atualize {pacote} para uma versão corrigida.", pacote=nome)
                 if indireta:
-                    dica += (f" Ela vem de outro pacote: atualize o pacote principal ou fixe "
-                             f"{nome}>={fixv or 'X'} no {Path(origem).name}.")
+                    dica += M(" Ela vem de outro pacote: atualize o pacote principal ou fixe "
+                              "{pacote}>={versao} no {arquivo}.", pacote=nome, versao=fixv or "X",
+                              arquivo=Path(origem).name)
                 findings.append(Finding(
                     tool="osv-scanner", severity=sev, message=msg,
                     file=origem, line=linha, rule=principal,
@@ -1777,20 +1852,20 @@ def parse_osv_json(data: dict, excludes: list[str]) -> list[Finding]:
 
 def run_osv(ctx: ScanContext) -> list[Finding]:
     if not ctx.deps_changed():
-        raise ScannerSkip("nenhuma dependência mudou")
+        raise ScannerSkip(T("nenhuma dependência mudou"))
     ultimo = None
     for cmd in (["osv-scanner", "scan", "source", "-r", "--format", "json", ctx.root],
                 ["osv-scanner", "--format", "json", "-r", ctx.root]):
         cp = _run(cmd, ctx.timeout)
         if "No package sources found" in (cp.stdout or "") + (cp.stderr or ""):
-            raise ScannerSkip("nenhum arquivo de dependências no projeto")
+            raise ScannerSkip(T("nenhum arquivo de dependências no projeto"))
         try:
             data = json.loads(cp.stdout or "")
         except json.JSONDecodeError:
             ultimo = cp
             continue  # versão antiga do osv-scanner: tenta a sintaxe antiga
         return parse_osv_json(data, ctx.excludes)
-    raise ScannerError(_erro_curto(ultimo)) if ultimo else ScannerError("sem saída")
+    raise ScannerError(_erro_curto(ultimo)) if ultimo else ScannerError(T("sem saída"))
 
 
 def run_gitleaks(ctx: ScanContext) -> list[Finding]:
@@ -1816,7 +1891,7 @@ def run_gitleaks(ctx: ScanContext) -> list[Finding]:
             continue
         findings.append(Finding(
             tool="gitleaks", severity="CRITICAL",
-            message=f"segredo exposto: {leak.get('RuleID', 'secret')}",
+            message=M("segredo exposto: {regra}", regra=leak.get('RuleID', 'secret')),
             file=arquivo, line=leak.get("StartLine", 0),
             rule=leak.get("RuleID", ""),
             fix="Revogue o segredo no serviço de origem e mova para o .env.",
@@ -2027,7 +2102,7 @@ def run_semgrep(ctx: ScanContext) -> list[Finding]:
     if ctx.changed is not None:
         alvos = ctx.changed_abs()
         if not alvos:
-            raise ScannerSkip("nenhum arquivo mudou")
+            raise ScannerSkip(T("nenhum arquivo mudou"))
     else:
         alvos = [ctx.root]
     cmd = ["semgrep", "scan", "--config", "auto", "--json", "-q"]
@@ -2189,13 +2264,13 @@ def _supabase_total(headers: dict, linhas: list) -> int:
 def run_supabase_live(ctx: "ScanContext") -> list[Finding]:
     url, chave = ctx.supabase_url.rstrip("/"), ctx.supabase_key
     if not url or not chave:
-        raise ScannerSkip("falta SUPABASE_URL ou a chave anon (veja --supabase-url / SUPABASE_ANON_KEY)")
+        raise ScannerSkip(T("falta SUPABASE_URL ou a chave anon (veja --supabase-url / SUPABASE_ANON_KEY)"))
     if not (url.startswith("https://") or re.match(r"http://(localhost|127\.0\.0\.1)(:\d+)?$", url)):
-        raise ScannerError(f"URL do Supabase precisa ser https:// (recebi {url})")
+        raise ScannerError(T("URL do Supabase precisa ser https:// (recebi {url})", url=url))
     tipo = supabase_tipo_chave(chave)
     if tipo in ("service_role", "secret"):
-        raise ScannerError("essa é a chave secreta (service_role), que passa por cima do RLS: "
-                           "o teste não vale nada com ela. Use a chave anon/publishable.")
+        raise ScannerError(T("essa é a chave secreta (service_role), que passa por cima do RLS: "
+                             "o teste não vale nada com ela. Use a chave anon/publishable."))
 
     tabelas, buckets = supabase_nomes_no_projeto(ctx)
     # o próprio Supabase lista as tabelas expostas (quando deixa)
@@ -2208,14 +2283,14 @@ def run_supabase_live(ctx: "ScanContext") -> list[Finding]:
     elif status in (401, 403) and ("api key" in json.dumps(spec).lower()
                                    or tipo not in ("anon", "publishable")):
         # chave errada: sem isto tudo pareceria "bloqueado" e o gate passaria à toa
-        raise ScannerError(f"o Supabase recusou a chave (HTTP {status}): confira a chave anon "
-                           f"e se ela é deste projeto ({url})")
+        raise ScannerError(T("o Supabase recusou a chave (HTTP {status}): confira a chave anon "
+                             "e se ela é deste projeto ({url})", status=status, url=url))
     status_b, _, lista = _supabase_http("GET", f"{url}/storage/v1/bucket", chave)
     if status_b == 200 and isinstance(lista, list):
         buckets.update(str(b.get("id") or b.get("name")) for b in lista if isinstance(b, dict))
 
     if not tabelas and not buckets:
-        raise ScannerSkip("nenhuma tabela ou bucket encontrado (nem no código, nem na API)")
+        raise ScannerSkip(T("nenhuma tabela ou bucket encontrado (nem no código, nem na API)"))
 
     achados: list[Finding] = []
     for tabela in sorted(tabelas)[:SUPABASE_MAX_TABELAS]:
@@ -2229,17 +2304,18 @@ def run_supabase_live(ctx: "ScanContext") -> list[Finding]:
         colunas = sorted({c for linha in linhas if isinstance(linha, dict) for c in linha})
         sensiveis = [c for c in colunas if _SB_COLUNA_SENSIVEL.search(c)]
         total = _supabase_total(headers, linhas)
-        msg = (f"Qualquer visitante (chave anon) lê a tabela '{tabela}': "
-               f"{total} linha(s) visíveis, colunas: {', '.join(colunas[:12])}"
-               + ("..." if len(colunas) > 12 else ""))
+        msg = M("Qualquer visitante (chave anon) lê a tabela '{tabela}': {total} linha(s) "
+                "visíveis, colunas: {colunas}", tabela=tabela, total=total,
+                colunas=", ".join(colunas[:12]) + ("..." if len(colunas) > 12 else ""))
         if sensiveis:
-            msg += f". Inclui dados sensíveis: {', '.join(sensiveis[:6])}"
+            msg += M(". Inclui dados sensíveis: {colunas}", colunas=", ".join(sensiveis[:6]))
         achados.append(Finding(
             tool="supabase-live", severity="CRITICAL" if sensiveis else "HIGH", message=msg,
             file=f"(supabase) tabela {tabela}", rule="SG051",
-            fix=(f"Ligue o RLS (alter table {tabela} enable row level security) e crie policies "
-                 f"só para quem pode ler (ex: using (auth.uid() = user_id)). Se a tabela é "
-                 f"pública de propósito, ponha em [supabase] public_tables no security_gate.toml."),
+            fix=M("Ligue o RLS (alter table {tabela} enable row level security) e crie policies "
+                  "só para quem pode ler (ex: using (auth.uid() = user_id)). Se a tabela é "
+                  "pública de propósito, ponha em [supabase] public_tables no security_gate.toml.",
+                  tabela=tabela),
         ))
     for bucket in sorted(b for b in buckets if b and b not in ctx.supabase_public):
         status, _, arquivos = _supabase_http(
@@ -2249,7 +2325,8 @@ def run_supabase_live(ctx: "ScanContext") -> list[Finding]:
             continue
         achados.append(Finding(
             tool="supabase-live", severity="MEDIUM",
-            message=f"Qualquer visitante (chave anon) lista os arquivos do bucket '{bucket}'",
+            message=M("Qualquer visitante (chave anon) lista os arquivos do bucket '{bucket}'",
+                      bucket=bucket),
             file=f"(supabase) bucket {bucket}", rule="SG052",
             fix=("Restrinja a policy de select em storage.objects (ex: só o dono: "
                  "(storage.foldername(name))[1] = auth.uid()::text). Se o bucket é público "
@@ -2275,19 +2352,19 @@ SCANNERS: dict[str, tuple[str | None, Callable[[ScanContext], list[Finding]]]] =
 def git_changed_files(root: str, ref: str, excludes: list[str]) -> list[str]:
     """Arquivos alterados em relação a REF + arquivos novos não rastreados."""
     if not tool_available("git"):
-        raise GateError("o modo --changed precisa do git instalado.")
+        raise GateError(T("o modo --changed precisa do git instalado."))
     base = ["git", "-c", "core.quotePath=false", "-C", root]
     ok = _run(base + ["rev-parse", "--is-inside-work-tree"], 60)
     if ok.returncode != 0 or ok.stdout.strip() != "true":
-        raise GateError(f"'{root}' não é um repositório git (rode 'git init' "
-                        f"ou use sem --changed).")
+        raise GateError(T("'{pasta}' não é um repositório git (rode 'git init' "
+                          "ou use sem --changed).", pasta=root))
     diff = _run(base + ["diff", "--name-only", "--relative", ref], 60)
     if diff.returncode != 0:
         if ref == "HEAD":
             # repositório sem nenhum commit ainda: tudo é novo
             diff = _run(base + ["ls-files", "--cached", "--others", "--exclude-standard"], 60)
         else:
-            raise GateError(f"referência git inválida: '{ref}'.")
+            raise GateError(T("referência git inválida: '{ref}'.", ref=ref))
     novos = _run(base + ["ls-files", "--others", "--exclude-standard"], 60)
     nomes = set()
     for bruta in (diff.stdout + "\n" + novos.stdout).splitlines():
@@ -2352,8 +2429,8 @@ def save_baseline(path: str, findings: list[Finding], cache: LineCache) -> None:
     dados = {
         "versao_gate": __version__,
         "criado_em": datetime.now().isoformat(timespec="seconds"),
-        "explicacao": "Problemas que já existiam quando o baseline foi criado. "
-                      "Eles não reprovam o gate; só problemas novos reprovam.",
+        "explicacao": T("Problemas que já existiam quando o baseline foi criado. "
+                        "Eles não reprovam o gate; só problemas novos reprovam."),
         "total": len(findings),
         "achados": [{"fingerprint": fingerprint(f, cache), "tool": f.tool, "rule": f.rule,
                      "severity": f.severity, "file": f.file, "line": f.line,
@@ -2612,6 +2689,22 @@ def _sort_key(f: Finding):
     return (-f.sev_rank(), f.tool, f.file, f.line)
 
 
+def traduzir_achados(achados: list[Finding]) -> None:
+    """Passa as mensagens e dicas para o idioma escolhido (--lang)."""
+    for f in achados:
+        f.message, f.fix = traduzir(f.message), traduzir(f.fix)
+        if _LANG != "pt" and f.file.startswith("("):  # local "virtual", sem arquivo
+            for pt, en in _LOCAIS_VIRTUAIS_EN.items():
+                if f.file.startswith(pt):
+                    f.file = en + f.file[len(pt):]
+                    break
+        traduzir_achados(f.also)
+
+
+_LOCAIS_VIRTUAIS_EN = {"(falta .gitignore)": "(missing .gitignore)", "(ambiente)": "(environment)",
+                       "(supabase) tabela ": "(supabase) table "}
+
+
 def run_gate(ctx: ScanContext, fail_on: list[str], only: list[str] | None,
              ignore: list[str] | None = None, baseline: Counter | None = None,
              strict: bool = False, jobs: int | None = None, group: bool = True) -> GateResult:
@@ -2624,21 +2717,22 @@ def run_gate(ctx: ScanContext, fail_on: list[str], only: list[str] | None,
     fila: list[str] = []
     for nome in escolhidos:
         if nome not in SCANNERS:
-            log(f"{C.YELLOW}aviso:{C.END} scanner desconhecido '{nome}', ignorando. "
-                f"Opções: {', '.join(SCANNERS)}")
+            log(f"{C.YELLOW}{T('aviso:')}{C.END} "
+                + T("scanner desconhecido '{nome}', ignorando. Opções: {opcoes}",
+                    nome=nome, opcoes=", ".join(SCANNERS)))
             continue
         binario, _ = SCANNERS[nome]
         if binario and not tool_available(binario):
-            result.skipped.append(f"{nome} (não instalado)")
-            log(f"{C.GRAY}[gate] {nome}: não instalado — pulando{C.END}")
+            result.skipped.append(f"{nome} ({T('não instalado')})")
+            log(f"{C.GRAY}[gate] {nome}: {T('não instalado — pulando')}{C.END}")
             continue
         fila.append(nome)
 
     if fila:
         workers = max(1, min(jobs or len(fila), len(fila)))
-        modo = "em paralelo" if workers > 1 else "um por vez"
-        log(f"{C.CYAN}[gate] rodando {modo}: {', '.join(fila)}  "
-            f"(tempo limite: {ctx.timeout}s cada){C.END}")
+        modo = T("em paralelo") if workers > 1 else T("um por vez")
+        log(f"{C.CYAN}[gate] " + T("rodando {modo}: {lista}  (tempo limite: {s}s cada)",
+                                   modo=modo, lista=", ".join(fila), s=ctx.timeout) + C.END)
 
     def _executar(nome: str):
         t0 = time.perf_counter()
@@ -2656,18 +2750,18 @@ def run_gate(ctx: ScanContext, fail_on: list[str], only: list[str] | None,
                 result.timings[nome] = round(dur, 2)
                 if isinstance(erro, ScannerSkip):
                     result.skipped.append(f"{nome} ({erro})")
-                    log(f"{C.GRAY}[gate] {nome}: pulado — {erro}{C.END}")
+                    log(f"{C.GRAY}[gate] {nome}: {T('pulado — {motivo}', motivo=erro)}{C.END}")
                 elif isinstance(erro, subprocess.TimeoutExpired):
-                    result.failed.append(f"{nome} (tempo esgotado: {ctx.timeout}s)")
-                    log(f"{C.YELLOW}[gate] {nome}: tempo esgotado ({ctx.timeout}s){C.END}")
+                    result.failed.append(f"{nome} ({T('tempo esgotado: {s}s', s=ctx.timeout)})")
+                    log(f"{C.YELLOW}[gate] {nome}: {T('tempo esgotado ({s}s)', s=ctx.timeout)}{C.END}")
                 elif erro is not None:
                     result.failed.append(f"{nome} ({erro})")
-                    log(f"{C.YELLOW}[gate] {nome}: falhou ao executar — {erro}{C.END}")
+                    log(f"{C.YELLOW}[gate] {nome}: {T('falhou ao executar — {erro}', erro=erro)}{C.END}")
                 else:
                     result.ran.append(nome)
                     brutos.extend(achados or [])
-                    log(f"{C.GRAY}[gate] {nome}: {len(achados or [])} achado(s) "
-                        f"({dur:.1f}s){C.END}")
+                    log(f"{C.GRAY}[gate] {nome}: "
+                        + T("{n} achado(s) ({s:.1f}s)", n=len(achados or []), s=dur) + C.END)
     # ordem estável na lista de scanners
     result.ran.sort(key=lambda n: list(SCANNERS).index(n))
 
@@ -2701,6 +2795,7 @@ def run_gate(ctx: ScanContext, fail_on: list[str], only: list[str] | None,
     if group:
         achados = group_findings(achados)
     achados.sort(key=_sort_key)
+    traduzir_achados(achados)  # só agora: o baseline usou o texto original
     result.findings = achados
     result.passed = apply_policy(achados, fail_on)
     if strict and result.failed:
@@ -2720,44 +2815,53 @@ def count_by_severity(findings: list[Finding]) -> dict[str, int]:
     return contagem
 
 
+def _resultado(passou: bool) -> str:
+    return T("PASSOU") if passou else T("REPROVOU")
+
+
 def print_report(result: GateResult, fail_on: list[str]) -> None:
     contagem = count_by_severity(result.findings)
     resumo = "  ".join(f"{s}:{contagem[s]}"
                        for s in ("CRITICAL", "HIGH", "MEDIUM", "LOW", "INFO"))
+    linha = f"{C.GRAY}-----------------------------------------------------------{C.END}"
 
     if not _QUIET:
         print()
-        print(f"{C.BOLD}================ RELATÓRIO DO SECURITY GATE ================{C.END}")
+        print(f"{C.BOLD}================ {T('RELATÓRIO DO SECURITY GATE')} ================{C.END}")
         if result.changed_info:
-            print(f"Modo: {result.changed_info}")
-        print(f"Scanners executados: {', '.join(result.ran) or '(nenhum)'}")
+            print(T("Modo: {modo}", modo=result.changed_info))
+        print(T("Scanners executados: {lista}", lista=", ".join(result.ran) or T("(nenhum)")))
         if result.skipped:
-            print(f"{C.GRAY}Pulados: {', '.join(result.skipped)}{C.END}")
+            print(f"{C.GRAY}{T('Pulados: {lista}', lista=', '.join(result.skipped))}{C.END}")
         if result.failed:
-            print(f"{C.YELLOW}Com erro: {', '.join(result.failed)}{C.END}")
-        print(f"Total de achados: {len(result.findings)}   [{resumo}]")
+            print(f"{C.YELLOW}{T('Com erro: {lista}', lista=', '.join(result.failed))}{C.END}")
+        print(T("Total de achados: {n}   [{resumo}]", n=len(result.findings), resumo=resumo))
         juntados = sum(len(f.also) for f in result.findings)
         if juntados:
-            print(f"{C.GRAY}Repetidos entre scanners (juntados): {juntados} — use --no-group "
-                  f"para ver separado{C.END}")
+            print(f"{C.GRAY}" + T("Repetidos entre scanners (juntados): {n} — use --no-group "
+                                  "para ver separado", n=juntados) + C.END)
         if result.baseline_count or result.baseline_file:
-            print(f"{C.GRAY}Já existiam (baseline, não reprovam): {result.baseline_count}{C.END}")
+            print(f"{C.GRAY}" + T("Já existiam (baseline, não reprovam): {n}",
+                                  n=result.baseline_count) + C.END)
         if result.baseline_resolved:
-            print(f"{C.GREEN}Do baseline, {result.baseline_resolved} problema(s) já foram "
-                  f"corrigidos — rode --baseline-create para atualizar.{C.END}")
+            print(f"{C.GREEN}" + T("Do baseline, {n} problema(s) já foram corrigidos — rode "
+                                   "--baseline-create para atualizar.",
+                                   n=result.baseline_resolved) + C.END)
         if result.inline_ignored:
-            print(f"{C.GRAY}Ignorados no código (gate: ignore): {result.inline_ignored}{C.END}")
+            print(f"{C.GRAY}" + T("Ignorados no código (gate: ignore): {n}",
+                                  n=result.inline_ignored) + C.END)
         if result.gitignored_count:
-            print(f"{C.GRAY}Em arquivos do .gitignore (não contam): {result.gitignored_count} "
-                  f"— use --no-gitignore para incluir{C.END}")
+            print(f"{C.GRAY}" + T("Em arquivos do .gitignore (não contam): {n} — use "
+                                  "--no-gitignore para incluir", n=result.gitignored_count) + C.END)
         if result.ignored_count:
-            print(f"{C.GRAY}Ignorados pela lista de exceções: {result.ignored_count}{C.END}")
-        politica = f"reprova se houver {', '.join(fail_on)}"
+            print(f"{C.GRAY}" + T("Ignorados pela lista de exceções: {n}",
+                                  n=result.ignored_count) + C.END)
+        politica = T("reprova se houver {sevs}", sevs=", ".join(fail_on))
         if result.strict:
-            politica += " — modo estrito (scanner com erro também reprova)"
-        print(f"Política: {politica}")
-        print(f"{C.GRAY}Tempo total: {result.total_seconds:.1f}s{C.END}")
-        print(f"{C.GRAY}-----------------------------------------------------------{C.END}")
+            politica += T(" — modo estrito (scanner com erro também reprova)")
+        print(T("Política: {politica}", politica=politica))
+        print(f"{C.GRAY}" + T("Tempo total: {s:.1f}s", s=result.total_seconds) + C.END)
+        print(linha)
         for f in result.findings:
             cor = C.RED if f.sev_rank() >= SEVERITY_ORDER["HIGH"] else C.YELLOW
             regra = f" [{f.rule}]" if f.rule else ""
@@ -2765,36 +2869,39 @@ def print_report(result: GateResult, fail_on: list[str]) -> None:
             if f.location():
                 print(f"             {C.GRAY}{f.location()}{C.END}")
             if f.also:
-                print(f"             {C.GRAY}também apontado por: {also_text(f)}{C.END}")
+                print(f"             {C.GRAY}" + T("também apontado por: {lista}",
+                                                   lista=also_text(f)) + C.END)
             if f.fix:
                 print(f"             {C.GRAY}↳ {f.fix}{C.END}")
-        print(f"{C.GRAY}-----------------------------------------------------------{C.END}")
+        print(linha)
         deps = dependency_summary(result.findings)
         if deps:
-            print(f"{C.BOLD}Dependências vulneráveis (resumo):{C.END}")
+            print(f"{C.BOLD}{T('Dependências vulneráveis (resumo):')}{C.END}")
             for p in deps:
                 cor = C.RED if SEVERITY_ORDER[p["pior"]] >= SEVERITY_ORDER["HIGH"] else C.YELLOW
                 print(f"  {cor}•{C.END} {_resumo_dep_texto(p)}")
-            print(f"{C.GRAY}-----------------------------------------------------------{C.END}")
+            print(linha)
 
+    rotulo = T("RESULTADO:")
+    passou = f"{C.GREEN}{C.BOLD}✔ {T('PASSOU')}{C.END}"
+    reprovou = f"{C.RED}{C.BOLD}✘ {T('REPROVOU')}{C.END}"
     if result.passed and result.failed:
-        print(f"RESULTADO: {C.GREEN}{C.BOLD}✔ PASSOU{C.END} — {C.YELLOW}mas incompleto: "
-              f"{len(result.failed)} scanner(s) com erro ({', '.join(result.failed)}). "
-              f"Use --strict para reprovar nesse caso.{C.END}"
-              + (f"  [{resumo}]" if _QUIET else ""))
+        print(f"{rotulo} {passou} — {C.YELLOW}"
+              + T("mas incompleto: {n} scanner(s) com erro ({lista}). Use --strict para "
+                  "reprovar nesse caso.", n=len(result.failed), lista=", ".join(result.failed))
+              + C.END + (f"  [{resumo}]" if _QUIET else ""))
     elif result.passed:
-        print(f"RESULTADO: {C.GREEN}{C.BOLD}✔ PASSOU{C.END} — pode seguir pro próximo passo."
+        print(f"{rotulo} {passou} — " + T("pode seguir pro próximo passo.")
               + (f"  [{resumo}]" if _QUIET else ""))
     else:
         motivo = ""
         if result.strict_failed and apply_policy(result.findings, fail_on):
-            motivo = " (modo estrito: scanner com erro)"
+            motivo = T(" (modo estrito: scanner com erro)")
         if _QUIET:
-            print(f"RESULTADO: {C.RED}{C.BOLD}✘ REPROVOU{C.END}{motivo} — rode sem --quiet "
-                  f"para ver os detalhes.  [{resumo}]")
+            print(f"{rotulo} {reprovou}{motivo} — "
+                  + T("rode sem --quiet para ver os detalhes.") + f"  [{resumo}]")
         else:
-            print(f"RESULTADO: {C.RED}{C.BOLD}✘ REPROVOU{C.END}{motivo} — corrija os pontos "
-                  f"acima antes de seguir.")
+            print(f"{rotulo} {reprovou}{motivo} — " + T("corrija os pontos acima antes de seguir."))
     if not _QUIET:
         print(f"{C.BOLD}==========================================================={C.END}")
 
@@ -2822,11 +2929,12 @@ def dependency_summary(findings: list[Finding]) -> list[dict]:
 
 
 def _resumo_dep_texto(p: dict) -> str:
-    txt = f"{p['pacote']} {p['versao']}".strip() + f": {p['falhas']} falha(s), pior {p['pior']}"
+    txt = f"{p['pacote']} {p['versao']}".strip() + T(": {n} falha(s), pior {pior}",
+                                                     n=p["falhas"], pior=p["pior"])
     if p["atualizar_para"]:
-        txt += f" → atualize para {p['atualizar_para']} ou mais nova"
+        txt += T(" → atualize para {versao} ou mais nova", versao=p["atualizar_para"])
     if p["indireta"]:
-        txt += " (indireta)"
+        txt += T(" (indireta)")
     return txt
 
 
@@ -2836,6 +2944,8 @@ def to_dict(result: GateResult) -> dict:
         "alvo": result.target,
         "data": result.timestamp,
         "resultado": "PASSOU" if result.passed else "REPROVOU",
+        "result": "PASSED" if result.passed else "FAILED",
+        "idioma": _LANG,
         "modo": result.changed_info or "projeto completo",
         "politica_reprova": result.fail_on,
         "modo_estrito": result.strict,
@@ -2858,33 +2968,34 @@ def to_dict(result: GateResult) -> dict:
 
 def to_markdown(result: GateResult) -> str:
     c = count_by_severity(result.findings)
-    status = "✔ PASSOU" if result.passed else "✘ REPROVOU"
+    status = ("✔ " if result.passed else "✘ ") + _resultado(result.passed)
     linhas = [
-        "# Relatório do Security Gate",
+        T("# Relatório do Security Gate"),
         "",
-        f"- **Resultado:** {status}",
-        f"- **Alvo:** `{result.target}`",
-        f"- **Data:** {result.timestamp}",
-        f"- **Modo:** {result.changed_info or 'projeto completo'}",
-        f"- **Política:** reprova se houver {', '.join(result.fail_on)}"
-        + (" (modo estrito)" if result.strict else ""),
-        f"- **Scanners executados:** {', '.join(result.ran) or '(nenhum)'}",
+        T("- **Resultado:** {status}", status=status),
+        T("- **Alvo:** `{alvo}`", alvo=result.target),
+        T("- **Data:** {data}", data=result.timestamp),
+        T("- **Modo:** {modo}", modo=result.changed_info or T("projeto completo")),
+        T("- **Política:** reprova se houver {sevs}", sevs=", ".join(result.fail_on))
+        + (T(" (modo estrito)") if result.strict else ""),
+        T("- **Scanners executados:** {lista}", lista=", ".join(result.ran) or T("(nenhum)")),
     ]
     if result.skipped:
-        linhas.append(f"- **Pulados:** {', '.join(result.skipped)}")
+        linhas.append(T("- **Pulados:** {lista}", lista=", ".join(result.skipped)))
     if result.failed:
-        linhas.append(f"- **Com erro:** {', '.join(result.failed)}")
+        linhas.append(T("- **Com erro:** {lista}", lista=", ".join(result.failed)))
     if result.baseline_file:
-        linhas.append(f"- **Baseline:** {result.baseline_count} já existiam (não reprovam)"
-                      + (f"; {result.baseline_resolved} corrigidos desde então"
+        linhas.append(T("- **Baseline:** {n} já existiam (não reprovam)", n=result.baseline_count)
+                      + (T("; {n} corrigidos desde então", n=result.baseline_resolved)
                          if result.baseline_resolved else ""))
     if result.inline_ignored:
-        linhas.append(f"- **Ignorados no código (gate: ignore):** {result.inline_ignored}")
+        linhas.append(T("- **Ignorados no código (gate: ignore):** {n}", n=result.inline_ignored))
     if result.gitignored_count:
-        linhas.append(f"- **Em arquivos do .gitignore (não contam):** {result.gitignored_count}")
+        linhas.append(T("- **Em arquivos do .gitignore (não contam):** {n}",
+                        n=result.gitignored_count))
     if result.ignored_count:
-        linhas.append(f"- **Ignorados por exceção:** {result.ignored_count}")
-    linhas.append(f"- **Tempo total:** {result.total_seconds:.1f}s")
+        linhas.append(T("- **Ignorados por exceção:** {n}", n=result.ignored_count))
+    linhas.append(T("- **Tempo total:** {s:.1f}s", s=result.total_seconds))
     linhas += [
         "",
         "| CRITICAL | HIGH | MEDIUM | LOW | INFO |",
@@ -2893,22 +3004,22 @@ def to_markdown(result: GateResult) -> str:
         "",
     ]
     if result.findings:
-        linhas += ["## Achados", "",
-                   "| Severidade | Ferramenta | Regra | Local | Problema | Como corrigir |",
+        linhas += [T("## Achados"), "",
+                   T("| Severidade | Ferramenta | Regra | Local | Problema | Como corrigir |"),
                    "|---|---|---|---|---|---|"]
         for f in result.findings:
             msg = f.message.replace("|", "\\|").replace("\n", " ")
             fix = (f.fix or "-").replace("|", "\\|")
             if f.also:
-                msg += f" _(também: {also_text(f)})_".replace("|", "\\|")
+                msg += (" _(" + T("também: {lista}", lista=also_text(f)) + ")_").replace("|", "\\|")
             linhas.append(f"| {f.severity} | {f.tool} | {f.rule or '-'} | "
                           f"`{f.location() or '-'}` | {msg} | {fix} |")
         deps = dependency_summary(result.findings)
         if deps:
-            linhas += ["", "## Dependências vulneráveis (resumo)", ""]
+            linhas += ["", T("## Dependências vulneráveis (resumo)"), ""]
             linhas += [f"- {_resumo_dep_texto(p)}" for p in deps]
     else:
-        linhas.append("_Nenhum achado novo._" if result.baseline_file else "_Nenhum achado._")
+        linhas.append(T("_Nenhum achado novo._") if result.baseline_file else T("_Nenhum achado._"))
     return "\n".join(linhas) + "\n"
 
 
@@ -2920,62 +3031,63 @@ def to_ai_prompt(result: GateResult, rerun_cmd: str = "") -> str:
     rerun_cmd = rerun_cmd or f'python security_gate.py "{result.target}"'
 
     if result.passed:
-        return ("O security gate PASSOU. Não há problemas bloqueantes.\n"
-                + (f"Há {len(avisos)} aviso(s) não bloqueante(s) que podem ser "
-                   "revisados depois.\n" if avisos else ""))
+        return (T("O security gate PASSOU. Não há problemas bloqueantes.") + "\n"
+                + (T("Há {n} aviso(s) não bloqueante(s) que podem ser revisados depois.",
+                     n=len(avisos)) + "\n" if avisos else ""))
 
     linhas = []
     if not bloqueiam and result.strict_failed:
         linhas += [
-            "O security gate REPROVOU porque um ou mais scanners não conseguiram rodar "
-            "(modo estrito):",
+            T("O security gate REPROVOU porque um ou mais scanners não conseguiram rodar "
+              "(modo estrito):"),
             *[f"- {x}" for x in result.failed],
             "",
-            "Verifique se a ferramenta está instalada corretamente ou aumente o tempo "
-            "limite (--timeout). Não altere o código por causa disso.",
+            T("Verifique se a ferramenta está instalada corretamente ou aumente o tempo "
+              "limite (--timeout). Não altere o código por causa disso."),
         ]
         return "\n".join(linhas) + "\n"
 
     linhas += [
-        "O security gate REPROVOU este código. Corrija os problemas abaixo.",
+        T("O security gate REPROVOU este código. Corrija os problemas abaixo."),
         "",
-        "Regras:",
-        "- Corrija apenas o necessário para resolver cada problema.",
-        "- Não altere funcionalidades que já estão funcionando.",
-        "- Segredos (API keys, senhas) devem sair do código e ir para variáveis "
-        "de ambiente (.env) — e o .env deve estar no .gitignore.",
-        "- Se um segredo real apareceu no código, avise que ele precisa ser revogado.",
-        "- Só use '# gate: ignore REGRA (motivo)' se tiver CERTEZA de que é falso "
-        "alarme, e explique o motivo.",
-        "- Entregue os arquivos alterados completos.",
+        T("Regras:"),
+        T("- Corrija apenas o necessário para resolver cada problema."),
+        T("- Não altere funcionalidades que já estão funcionando."),
+        T("- Segredos (API keys, senhas) devem sair do código e ir para variáveis "
+          "de ambiente (.env) — e o .env deve estar no .gitignore."),
+        T("- Se um segredo real apareceu no código, avise que ele precisa ser revogado."),
+        T("- Só use '# gate: ignore REGRA (motivo)' se tiver CERTEZA de que é falso "
+          "alarme, e explique o motivo."),
+        T("- Entregue os arquivos alterados completos."),
         "",
-        f"PROBLEMAS BLOQUEANTES ({len(bloqueiam)}):",
+        T("PROBLEMAS BLOQUEANTES ({n}):", n=len(bloqueiam)),
     ]
     for i, f in enumerate(bloqueiam, 1):
         regra = f" [{f.rule}]" if f.rule else ""
-        local = f" em {f.location()}" if f.location() else ""
+        local = T(" em {local}", local=f.location()) if f.location() else ""
         linhas.append(f"{i}. [{f.severity}] ({f.tool}){regra}{local}: {f.message}")
         if f.also:
-            linhas.append(f"   (mesmo problema, também apontado por: {also_text(f)})")
+            linhas.append("   " + T("(mesmo problema, também apontado por: {lista})",
+                                    lista=also_text(f)))
         if f.fix:
-            linhas.append(f"   Dica: {f.fix}")
+            linhas.append("   " + T("Dica: {dica}", dica=f.fix))
     if avisos:
-        linhas += ["", f"AVISOS NÃO BLOQUEANTES ({len(avisos)}) — corrija se for simples:"]
+        linhas += ["", T("AVISOS NÃO BLOQUEANTES ({n}) — corrija se for simples:", n=len(avisos))]
         for f in avisos:
-            local = f" em {f.location()}" if f.location() else ""
+            local = T(" em {local}", local=f.location()) if f.location() else ""
             linhas.append(f"- [{f.severity}] ({f.tool}){local}: {f.message}")
     linhas += [
         "",
-        "Depois de corrigir, rode de novo:",
+        T("Depois de corrigir, rode de novo:"),
         f"    {rerun_cmd}",
-        "e repita até o resultado ser PASSOU.",
+        T("e repita até o resultado ser PASSOU."),
     ]
     return "\n".join(linhas) + "\n"
 
 
 def save_text(path: str, content: str) -> None:
     Path(path).write_text(content, encoding="utf-8")
-    log(f"{C.GRAY}[gate] salvo: {path}{C.END}")
+    log(f"{C.GRAY}[gate] {T('salvo: {arquivo}', arquivo=path)}{C.END}")
 
 
 # =========================================================================== #
@@ -3016,7 +3128,8 @@ def to_sarif(result: GateResult) -> dict:
         for f in achados:
             rid = f.rule or f"{tool}-generico"
             if rid not in regras:
-                descricao = RULE_INFO.get(rid, (None, f.message))[1] if tool == "custom" else f.message
+                descricao = (T(RULE_INFO[rid][1]) if tool == "custom" and rid in RULE_INFO
+                             else f.message)
                 regras[rid] = {
                     "id": rid,
                     "name": rid,
@@ -3190,25 +3303,30 @@ def _sev_var(sev: str) -> str:
             "LOW": "--low", "INFO": "--info"}.get(sev, "--low")
 
 
+def _sev_label(sev: str) -> str:
+    return T(SEV_LABEL_PT[sev]) if sev in SEV_LABEL_PT else sev
+
+
 def _severity_chart_html(contagem: dict[str, int]) -> str:
     """Barras horizontais em HTML (o texto não encolhe no celular).
     Cada barra tem nome e valor escritos — a cor nunca é a única pista."""
     ordem = ["CRITICAL", "HIGH", "MEDIUM", "LOW", "INFO"]
     total = sum(contagem.get(s, 0) for s in ordem)
     maior = max([contagem.get(s, 0) for s in ordem] + [1])
-    linhas = ['<div class="bars" role="img" aria-label="Achados por gravidade: '
-              + html.escape(", ".join(f"{SEV_LABEL_PT[s]} {contagem.get(s, 0)}" for s in ordem),
-                            quote=True) + '">']
+    linhas = ['<div class="bars" role="img" aria-label="' + html.escape(
+        T("Achados por gravidade: {lista}",
+          lista=", ".join(f"{_sev_label(s)} {contagem.get(s, 0)}" for s in ordem)), quote=True)
+              + '">']
     for sev in ordem:
         n = contagem.get(sev, 0)
         largura = 0 if n == 0 else max(1.5, 100 * n / maior)
         pct = (100 * n / total) if total else 0
-        dica = f"{SEV_LABEL_PT[sev]}: {n} achado(s) — {pct:.0f}% do total"
+        dica = T("{sev}: {n} achado(s) — {pct:.0f}% do total", sev=_sev_label(sev), n=n, pct=pct)
         barra = (f'<div class="bar" style="width:{largura:.1f}%;background:var({_sev_var(sev)})">'
                  f'</div>' if n else "")
         linhas.append(
             f'<div class="brow" data-tip="{html.escape(dica, quote=True)}" aria-hidden="true">'
-            f'<span class="lbl">{SEV_ICON[sev]} {SEV_LABEL_PT[sev]}</span>'
+            f'<span class="lbl">{SEV_ICON[sev]} {_sev_label(sev)}</span>'
             f'<div class="track">{barra}</div><span class="val">{n}</span></div>')
     linhas.append("</div>")
     return "".join(linhas)
@@ -3221,47 +3339,46 @@ def to_html(result: GateResult) -> str:
     bloqueantes = sum(1 for f in result.findings if f.severity.upper() in gatilho)
     ok = result.passed
 
+    titulo_v = _resultado(ok)
     if ok:
-        titulo_v = "PASSOU"
-        sub_v = "Nenhum problema bloqueante. Pode seguir para o próximo passo."
+        sub_v = T("Nenhum problema bloqueante. Pode seguir para o próximo passo.")
     elif result.strict_failed and not bloqueantes:
-        titulo_v = "REPROVOU"
-        sub_v = "Modo estrito: um ou mais scanners não conseguiram rodar."
+        sub_v = T("Modo estrito: um ou mais scanners não conseguiram rodar.")
     else:
-        titulo_v = "REPROVOU"
-        sub_v = f"{bloqueantes} problema(s) bloqueante(s). Corrija antes de seguir."
+        sub_v = T("{n} problema(s) bloqueante(s). Corrija antes de seguir.", n=bloqueantes)
 
     try:
-        data_legivel = datetime.fromisoformat(result.timestamp).strftime("%d/%m/%Y %H:%M")
+        formato = "%Y-%m-%d %H:%M" if _LANG == "en" else "%d/%m/%Y %H:%M"
+        data_legivel = datetime.fromisoformat(result.timestamp).strftime(formato)
     except (TypeError, ValueError):
         data_legivel = result.timestamp
-    meta = [("Projeto", result.target), ("Data", data_legivel),
-            ("Modo", result.changed_info or "projeto completo"),
-            ("Política", "reprova se houver " + ", ".join(result.fail_on)
-             + (" (modo estrito)" if result.strict else "")),
-            ("Scanners executados", ", ".join(result.ran) or "(nenhum)")]
+    meta = [(T("Projeto"), result.target), (T("Data"), data_legivel),
+            (T("Modo"), result.changed_info or T("projeto completo")),
+            (T("Política"), T("reprova se houver {sevs}", sevs=", ".join(result.fail_on))
+             + (T(" (modo estrito)") if result.strict else "")),
+            (T("Scanners executados"), ", ".join(result.ran) or T("(nenhum)"))]
     if result.skipped:
-        meta.append(("Pulados", ", ".join(result.skipped)))
+        meta.append((T("Pulados"), ", ".join(result.skipped)))
     if result.failed:
-        meta.append(("Com erro", ", ".join(result.failed)))
+        meta.append((T("Com erro"), ", ".join(result.failed)))
     if result.baseline_file:
-        txt = f"{result.baseline_count} já existiam (não reprovam)"
+        txt = T("{n} já existiam (não reprovam)", n=result.baseline_count)
         if result.baseline_resolved:
-            txt += f"; {result.baseline_resolved} corrigido(s) desde então"
+            txt += T("; {n} corrigido(s) desde então", n=result.baseline_resolved)
         meta.append(("Baseline", txt))
     if result.inline_ignored:
-        meta.append(("Ignorados no código", str(result.inline_ignored)))
+        meta.append((T("Ignorados no código"), str(result.inline_ignored)))
     if result.gitignored_count:
-        meta.append(("Em arquivos do .gitignore", str(result.gitignored_count)))
+        meta.append((T("Em arquivos do .gitignore"), str(result.gitignored_count)))
     if result.ignored_count:
-        meta.append(("Ignorados por exceção", str(result.ignored_count)))
+        meta.append((T("Ignorados por exceção"), str(result.ignored_count)))
     meta_html = "".join(f"<li><b>{e(k)}</b><span>{e(v)}</span></li>" for k, v in meta)
 
     tiles = [
-        ("Achados", len(result.findings)),
-        ("Bloqueantes", bloqueantes),
-        ("Scanners executados", len(result.ran)),
-        ("Tempo total", f"{result.total_seconds:.1f}s"),
+        (T("Achados"), len(result.findings)),
+        (T("Bloqueantes"), bloqueantes),
+        (T("Scanners executados"), len(result.ran)),
+        (T("Tempo total"), f"{result.total_seconds:.1f}s"),
     ]
     tiles_html = "".join(f'<div class="tile"><div class="v">{e(v)}</div>'
                          f'<div class="k">{e(k)}</div></div>' for k, v in tiles)
@@ -3270,7 +3387,7 @@ def to_html(result: GateResult) -> str:
     chips = "".join(
         f'<button class="chipbtn" type="button" aria-pressed="true" data-sev="{s}">'
         f'<span class="dot" style="background:var({_sev_var(s)})"></span>'
-        f'{e(SEV_LABEL_PT[s])} ({c[s]})</button>' for s in presentes)
+        f'{e(_sev_label(s))} ({c[s]})</button>' for s in presentes)
     ferramentas = sorted({f.tool for f in result.findings})
     opc = "".join(f'<option value="{e(t)}">{e(t)}</option>' for t in ferramentas)
 
@@ -3278,43 +3395,50 @@ def to_html(result: GateResult) -> str:
     for f in result.findings:
         busca = " ".join([f.message, f.file, f.rule, f.tool, f.fix,
                           *(f"{o.tool} {o.rule}" for o in f.also)]).lower()
-        bloq = '<span class="tag">bloqueia</span>' if f.severity.upper() in gatilho else ""
+        bloq = (f'<span class="tag">{e(T("bloqueia"))}</span>'
+                if f.severity.upper() in gatilho else "")
         regra = f'<span class="tag">{e(f.rule)}</span>' if f.rule else ""
         loc = f'<div class="loc">{e(f.location())}</div>' if f.location() else ""
         fix = f'<div class="fix">↳ {e(f.fix)}</div>' if f.fix else ""
         if f.also:
-            fix = f'<div class="loc">também apontado por: {e(also_text(f))}</div>' + fix
+            fix = (f'<div class="loc">{e(T("também apontado por: {lista}", lista=also_text(f)))}'
+                   f'</div>' + fix)
         itens.append(
             f'<div class="f" data-sev="{e(f.severity)}" data-tool="{e(f.tool)}" '
             f'data-busca="{e(busca)}">'
             f'<div><span class="sev"><span class="dot" style="background:var({_sev_var(f.severity)})">'
-            f'</span>{e(SEV_LABEL_PT.get(f.severity, f.severity))}</span>'
+            f'</span>{e(_sev_label(f.severity))}</span>'
             f'<div class="sub">{e(f.tool)}</div></div>'
             f'<div><div class="msg">{e(f.message)}{regra}{bloq}</div>{loc}{fix}</div></div>')
 
     if result.findings:
         lista = (f'<div class="filters">{chips}'
-                 f'<select id="ftool" aria-label="Filtrar por scanner">'
-                 f'<option value="">Todos os scanners</option>{opc}</select>'
-                 f'<input id="fbusca" type="search" placeholder="Buscar arquivo, regra, texto…" '
-                 f'aria-label="Buscar"></div>'
-                 f'<div class="sub" style="margin-bottom:6px">Mostrando <b id="fcount">'
-                 f'{len(result.findings)}</b> de {len(result.findings)}</div>'
+                 f'<select id="ftool" aria-label="{e(T("Filtrar por scanner"))}">'
+                 f'<option value="">{e(T("Todos os scanners"))}</option>{opc}</select>'
+                 f'<input id="fbusca" type="search" placeholder="{e(T("Buscar arquivo, regra, texto…"))}" '
+                 f'aria-label="{e(T("Buscar"))}"></div>'
+                 f'<div class="sub" style="margin-bottom:6px">'
+                 + T("Mostrando {visiveis} de {total}",
+                     visiveis=f'<b id="fcount">{len(result.findings)}</b>',
+                     total=len(result.findings))
+                 + '</div>'
                  + "".join(itens)
-                 + '<div id="fvazio" class="empty" hidden>Nenhum achado com esses filtros.</div>')
+                 + f'<div id="fvazio" class="empty" hidden>{e(T("Nenhum achado com esses filtros."))}</div>')
     else:
-        lista = ('<div class="empty">Nenhum achado novo. ✔</div>' if result.baseline_file
-                 else '<div class="empty">Nenhum achado. ✔</div>')
+        lista = (f'<div class="empty">{e(T("Nenhum achado novo."))} ✔</div>' if result.baseline_file
+                 else f'<div class="empty">{e(T("Nenhum achado."))} ✔</div>')
 
     aviso_falha = ""
     if result.failed and not result.strict:
-        aviso_falha = ('<div class="warn">⚠ Alguns scanners não conseguiram rodar — o resultado '
-                       'pode estar incompleto. Use --strict para reprovar nesses casos.</div>')
+        aviso_falha = ('<div class="warn">⚠ ' + e(T(
+            "Alguns scanners não conseguiram rodar — o resultado pode estar incompleto. "
+            "Use --strict para reprovar nesses casos.")) + '</div>')
 
     classe = "pass" if ok else "fail"
     icone = "✔" if ok else "✘"
+    idioma = "en" if _LANG == "en" else "pt-BR"
     return f"""<!DOCTYPE html>
-<html lang="pt-BR">
+<html lang="{idioma}">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -3323,7 +3447,7 @@ def to_html(result: GateResult) -> str:
 </head>
 <body>
 <div class="wrap">
-  <h1>Relatório do Security Gate</h1>
+  <h1>{e(T("Relatório do Security Gate"))}</h1>
   <div class="sub">{e(result.target)} · {e(data_legivel)} · security_gate v{e(__version__)}</div>
 
   <div class="card">
@@ -3335,14 +3459,13 @@ def to_html(result: GateResult) -> str:
   <div class="tiles">{tiles_html}</div>
 
   <div class="grid2">
-    <div class="card"><h2>Achados por gravidade</h2>{_severity_chart_html(c)}</div>
-    <div class="card"><h2>Detalhes da execução</h2><ul class="meta">{meta_html}</ul></div>
+    <div class="card"><h2>{e(T("Achados por gravidade"))}</h2>{_severity_chart_html(c)}</div>
+    <div class="card"><h2>{e(T("Detalhes da execução"))}</h2><ul class="meta">{meta_html}</ul></div>
   </div>
 
-  <div class="card"><h2>Achados</h2>{lista}</div>
+  <div class="card"><h2>{e(T("Achados"))}</h2>{lista}</div>
 
-  <footer>Gerado pelo Security Gate — triagem automática de segurança.
-  Não substitui revisão humana.</footer>
+  <footer>{e(T("Gerado pelo Security Gate — triagem automática de segurança. Não substitui revisão humana."))}</footer>
 </div>
 <div id="tip" role="tooltip"></div>
 <script>{HTML_JS}</script>
@@ -3454,10 +3577,11 @@ def init_ci(target: str) -> int:
     destino = raiz / WORKFLOW_PATH
     criados = []
     if destino.exists():
-        log(f"{C.YELLOW}Já existe:{C.END} {destino} (não sobrescrevi).")
+        log(f"{C.YELLOW}{T('Já existe:')}{C.END} {destino} {T('(não sobrescrevi).')}")
     else:
         destino.parent.mkdir(parents=True, exist_ok=True)
-        destino.write_text(WORKFLOW_TEMPLATE, encoding="utf-8")
+        destino.write_text(WORKFLOW_TEMPLATE_EN if _LANG == "en" else WORKFLOW_TEMPLATE,
+                           encoding="utf-8")
         criados.append(str(destino))
     # o workflow roda "python security_gate.py" na raiz do projeto
     copia = raiz / "security_gate.py"
@@ -3466,11 +3590,11 @@ def init_ci(target: str) -> int:
         shutil.copy2(este, copia)
         criados.append(str(copia))
     elif copia.resolve() != este:
-        log(f"{C.GRAY}security_gate.py já existe no projeto (mantive o que estava).{C.END}")
+        log(f"{C.GRAY}{T('security_gate.py já existe no projeto (mantive o que estava).')}{C.END}")
     for c in criados:
-        log(f"{C.GREEN}Criado:{C.END} {c}")
+        log(f"{C.GREEN}{T('Criado:')}{C.END} {c}")
     if criados:
-        log("Faça commit desses arquivos e dê push: o GitHub passa a rodar o gate sozinho.")
+        log(T("Faça commit desses arquivos e dê push: o GitHub passa a rodar o gate sozinho."))
     return 0
 
 
@@ -3483,6 +3607,9 @@ CONFIG_TEMPLATE = """\
 # Opções passadas na linha de comando têm prioridade sobre este arquivo.
 
 [gate]
+# Idioma das mensagens: "pt" (padrão) ou "en" (inglês)
+# lang = "en"
+
 # Severidades que REPROVAM: INFO, LOW, MEDIUM, HIGH, CRITICAL
 fail_on = ["HIGH", "CRITICAL"]
 
@@ -3549,13 +3676,182 @@ public_tables = []
 public_buckets = []
 """
 
+CONFIG_TEMPLATE_EN = """\
+# security_gate.toml — Security Gate settings for this project.
+# It lives at the project root and is read automatically.
+# Command-line options take precedence over this file.
+
+[gate]
+# Message language: "pt" (Portuguese, default) or "en"
+lang = "en"
+
+# Severities that FAIL the gate: INFO, LOW, MEDIUM, HIGH, CRITICAL
+fail_on = ["HIGH", "CRITICAL"]
+
+# Which scanners to run (delete the line to run every installed one)
+# Options: custom, bandit, pip-audit, osv-scanner, gitleaks, semgrep
+# scanners = ["custom", "bandit", "osv-scanner", "gitleaks"]
+
+# Folders to skip. true = default list (venv, node_modules, .git, ...)
+exclude = true
+# exclude = ["venv", "test_data"]
+
+# Reports written on every run (leave "" to skip)
+report_md = ""
+report_json = ""
+report_html = ""   # e.g. "security_report.html"
+sarif = ""         # e.g. "security_gate.sarif" (VS Code / GitHub Security)
+ai_prompt = ""
+
+# Show only the final result
+quiet = false
+
+# Merge the same issue reported by different scanners (same line)
+group = true
+
+# Skip files ignored by .gitignore (backups, .env, local data...)
+gitignore = true
+
+# Time limit for each scanner, in seconds
+timeout = 300
+
+# semgrep also runs the gate's data-flow rules
+# (request data reaching SQL, shell, files, URLs...)
+semgrep_taint = true
+
+# How many scanners run at the same time (1 = one at a time). Default: all together.
+# jobs = 4
+
+# Strict mode: if a scanner errors or times out, the gate FAILS
+strict = false
+
+# Baseline: known issues that don't fail. Create it with --baseline-create.
+# If security_gate_baseline.json exists at the root, it is used automatically.
+# baseline = "security_gate_baseline.json"
+
+# Exceptions (false alarms already reviewed). Formats:
+#   "B101"              -> ignore the rule in the whole project
+#   "SG001:app.py"      -> ignore it only in this file
+#   "SG001:app.py:12"   -> ignore it only on this line
+# Tip: for a single case, prefer a comment on the line:  # gate: ignore SG001 (reason)
+ignore = []
+
+[custom]
+# Turn off specific built-in rules (see: python security_gate.py --list-rules)
+disable = []
+
+[supabase]
+# Live test (only with --supabase-live): the gate visits your project as an
+# anonymous visitor, with the anon key, and checks what it can READ.
+# It writes nothing. The URL and key can also come from the project's .env
+# (SUPABASE_URL and SUPABASE_ANON_KEY, with or without NEXT_PUBLIC_/VITE_).
+# url = "https://xxxx.supabase.co"
+# Tables and buckets that are public on purpose (not reported)
+public_tables = []
+public_buckets = []
+"""
+
+WORKFLOW_TEMPLATE_EN = """\
+# Security Gate — runs on every push/pull request on GitHub.
+# Created by: python security_gate.py --init-ci --lang en
+#
+# What it does:
+#   1. installs the scanners
+#   2. runs security_gate.py
+#   3. publishes the report (HTML/Markdown) and the SARIF file
+#   4. fails the check if the gate FAILS
+#
+# GitHub "Security" tab: free on PUBLIC repositories. On PRIVATE repositories
+# it needs GitHub Code Security (paid) — without it, the SARIF upload only
+# shows a warning and everything else works.
+
+name: Security Gate
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  security-events: write   # to upload the SARIF to the Security tab
+
+jobs:
+  security-gate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Check out the code
+        uses: actions/checkout@v7
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Install Python scanners
+        run: pip install bandit pip-audit semgrep
+
+      - name: Install gitleaks and osv-scanner
+        # Go is already installed on GitHub's runner
+        run: |
+          go install github.com/zricethezav/gitleaks/v8@latest
+          go install github.com/google/osv-scanner/v2/cmd/osv-scanner@latest
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+
+      - name: Run the Security Gate
+        id: gate
+        continue-on-error: true   # lets the reports be published before failing
+        run: >-
+          python security_gate.py .
+          --lang en
+          --exclude
+          --sarif security_gate.sarif
+          --report-html security_report.html
+          --report-md security_report.md
+
+      - name: Summary on the run page
+        if: always()
+        run: |
+          if [ -f security_report.md ]; then
+            cat security_report.md >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload SARIF to the Security tab
+        if: always() && hashFiles('security_gate.sarif') != ''
+        continue-on-error: true   # private repo without Code Security doesn't break
+        uses: github/codeql-action/upload-sarif@v4
+        with:
+          sarif_file: security_gate.sarif
+          category: security-gate
+
+      - name: Keep the reports
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: security-gate-report
+          path: |
+            security_report.html
+            security_report.md
+            security_gate.sarif
+          if-no-files-found: ignore
+
+      - name: Gate result
+        if: steps.gate.outcome == 'failure'
+        run: |
+          echo "::error::Security Gate FAILED — see this run's summary and report."
+          exit 1
+"""
+
 
 def load_config(target: str, explicit: str | None) -> tuple[dict, str]:
     """Lê o security_gate.toml. Retorna (config, caminho) ou ({}, '')."""
     caminho = Path(explicit) if explicit else Path(target) / CONFIG_NAME
     if not caminho.exists():
         if explicit:
-            print(f"{C.YELLOW}aviso:{C.END} arquivo de configuração não encontrado: {caminho}")
+            print(f"{C.YELLOW}{T('aviso:')}{C.END} " + T("arquivo de configuração não encontrado: {arquivo}",
+                                           arquivo=caminho))
         return {}, ""
     try:
         import tomllib  # Python 3.11+
@@ -3563,39 +3859,41 @@ def load_config(target: str, explicit: str | None) -> tuple[dict, str]:
         try:
             import tomli as tomllib  # type: ignore
         except ModuleNotFoundError:
-            print(f"{C.YELLOW}aviso:{C.END} seu Python não lê .toml (precisa 3.11+ "
-                  f"ou 'pip install tomli'). Ignorando {caminho.name}.")
+            print(f"{C.YELLOW}{T('aviso:')}{C.END} " + T("seu Python não lê .toml (precisa 3.11+ ou "
+                                           "'pip install tomli'). Ignorando {arquivo}.",
+                                           arquivo=caminho.name))
             return {}, ""
     try:
         with open(caminho, "rb") as fh:
             return tomllib.load(fh), str(caminho)
     except Exception as e:  # noqa: BLE001
-        print(f"{C.YELLOW}aviso:{C.END} erro lendo {caminho}: {e}. Ignorando.")
+        print(f"{C.YELLOW}{T('aviso:')}{C.END} " + T("erro lendo {arquivo}: {erro}. Ignorando.",
+                                       arquivo=caminho, erro=e))
         return {}, ""
 
 
 def init_config(target: str) -> int:
     destino = Path(target) / CONFIG_NAME
     if destino.exists():
-        print(f"{C.YELLOW}Já existe:{C.END} {destino} (não sobrescrevi).")
+        print(f"{C.YELLOW}{T('Já existe:')}{C.END} {destino} {T('(não sobrescrevi).')}")
         return 0
-    destino.write_text(CONFIG_TEMPLATE, encoding="utf-8")
-    print(f"{C.GREEN}Criado:{C.END} {destino}")
+    destino.write_text(CONFIG_TEMPLATE_EN if _LANG == "en" else CONFIG_TEMPLATE, encoding="utf-8")
+    print(f"{C.GREEN}{T('Criado:')}{C.END} {destino}")
     return 0
 
 
 def list_rules() -> int:
-    print(f"{C.BOLD}Regras próprias (scanner 'custom'):{C.END}\n")
+    print(f"{C.BOLD}{T('Regras próprias (scanner custom):')}{C.END}\n")
     for rid in sorted(RULE_INFO):
         sev, msg = RULE_INFO[rid]
-        print(f"  {rid}  [{sev:<8}]  {msg}")
-    print(f"\n{C.BOLD}Regras de fluxo de dado (rodam dentro do semgrep):{C.END}\n")
+        print(f"  {rid}  [{sev:<8}]  {T(msg)}")
+    print(f"\n{C.BOLD}{T('Regras de fluxo de dado (rodam dentro do semgrep):')}{C.END}\n")
     sev_semgrep = {"ERROR": "HIGH", "WARNING": "MEDIUM", "INFO": "LOW"}
     for r in TAINT_RULES:
-        print(f"  {r['id']:<22}  [{sev_semgrep[r['severity']]:<8}]  {r['message']}")
-    print("Desligar todas: --no-taint ou semgrep_taint = false no security_gate.toml")
-    print("\nPara desligar uma: no security_gate.toml, [custom] disable = [\"SG006\"]")
-    print("Para ignorar um caso só: comentário na linha  # gate: ignore SG001 (motivo)")
+        print(f"  {r['id']:<22}  [{sev_semgrep[r['severity']]:<8}]  {T(r['message'])}")
+    print(T("Desligar todas: --no-taint ou semgrep_taint = false no security_gate.toml"))
+    print("\n" + T("Para desligar uma: no security_gate.toml, [custom] disable = [\"SG006\"]"))
+    print(T("Para ignorar um caso só: comentário na linha  # gate: ignore SG001 (motivo)"))
     return 0
 
 
@@ -3994,8 +4292,693 @@ def _self_test_body() -> int:
             pass
     ok("28: Supabase ao vivo: acha tabelas/buckets no projeto e recusa a chave secreta")
 
+    # --- idioma: --lang en traduz no fim, sem mudar o original ------------- #
+    msg = M("segredo exposto: {regra}", regra="aws") + M(" (indireta)")
+    set_lang("en")
+    try:
+        assert T("PASSOU") == "PASSED" and traduzir(msg) == "exposed secret: aws (transitive)"
+    finally:
+        set_lang("pt")
+    assert str(msg) == "segredo exposto: aws (indireta)" and T("PASSOU") == "PASSOU"
+    ok("29: idioma: inglês traduz mensagens montadas; português continua o padrão")
+
     print(f"\n{C.GREEN}Todos os testes passaram.{C.END}")
     return 0
+
+
+# =========================================================================== #
+# Tradução para inglês (--lang en). Chave = texto original em português.
+# Os {campos} precisam ser os mesmos dos dois lados (o teste confere).
+# =========================================================================== #
+_EN: dict[str, str] = {
+    # --- resultado e relatório no terminal ---------------------------------- #
+    "RESULTADO:": "RESULT:",
+    "PASSOU": "PASSED",
+    "REPROVOU": "FAILED",
+    "RELATÓRIO DO SECURITY GATE": "SECURITY GATE REPORT",
+    "Modo: {modo}": "Mode: {modo}",
+    "Scanners executados: {lista}": "Scanners run: {lista}",
+    "(nenhum)": "(none)",
+    "Pulados: {lista}": "Skipped: {lista}",
+    "Com erro: {lista}": "Failed to run: {lista}",
+    "Total de achados: {n}   [{resumo}]": "Total findings: {n}   [{resumo}]",
+    "Repetidos entre scanners (juntados): {n} — use --no-group para ver separado":
+        "Duplicates across scanners (merged): {n} — use --no-group to see them separately",
+    "Já existiam (baseline, não reprovam): {n}": "Already known (baseline, don't fail): {n}",
+    "Do baseline, {n} problema(s) já foram corrigidos — rode --baseline-create para atualizar.":
+        "{n} baseline issue(s) have been fixed — run --baseline-create to update it.",
+    "Ignorados no código (gate: ignore): {n}": "Ignored in code (gate: ignore): {n}",
+    "Em arquivos do .gitignore (não contam): {n} — use --no-gitignore para incluir":
+        "In .gitignore'd files (don't count): {n} — use --no-gitignore to include them",
+    "Ignorados pela lista de exceções: {n}": "Ignored by the exception list: {n}",
+    "reprova se houver {sevs}": "fails on {sevs}",
+    " — modo estrito (scanner com erro também reprova)":
+        " — strict mode (a scanner error also fails)",
+    "Política: {politica}": "Policy: {politica}",
+    "Tempo total: {s:.1f}s": "Total time: {s:.1f}s",
+    "também apontado por: {lista}": "also reported by: {lista}",
+    "Dependências vulneráveis (resumo):": "Vulnerable dependencies (summary):",
+    "mas incompleto: {n} scanner(s) com erro ({lista}). Use --strict para reprovar nesse caso.":
+        "but incomplete: {n} scanner(s) failed to run ({lista}). Use --strict to fail in this case.",
+    "pode seguir pro próximo passo.": "good to go to the next step.",
+    " (modo estrito: scanner com erro)": " (strict mode: scanner error)",
+    "rode sem --quiet para ver os detalhes.": "run without --quiet to see the details.",
+    "corrija os pontos acima antes de seguir.": "fix the issues above before moving on.",
+    ": {n} falha(s), pior {pior}": ": {n} vulnerability(ies), worst {pior}",
+    " → atualize para {versao} ou mais nova": " → upgrade to {versao} or newer",
+    " (indireta)": " (transitive)",
+    # --- Markdown ------------------------------------------------------------ #
+    "# Relatório do Security Gate": "# Security Gate Report",
+    "- **Resultado:** {status}": "- **Result:** {status}",
+    "- **Alvo:** `{alvo}`": "- **Target:** `{alvo}`",
+    "- **Data:** {data}": "- **Date:** {data}",
+    "- **Modo:** {modo}": "- **Mode:** {modo}",
+    "projeto completo": "full project",
+    "- **Política:** reprova se houver {sevs}": "- **Policy:** fails on {sevs}",
+    " (modo estrito)": " (strict mode)",
+    "- **Scanners executados:** {lista}": "- **Scanners run:** {lista}",
+    "- **Pulados:** {lista}": "- **Skipped:** {lista}",
+    "- **Com erro:** {lista}": "- **Failed to run:** {lista}",
+    "- **Baseline:** {n} já existiam (não reprovam)": "- **Baseline:** {n} already known (don't fail)",
+    "; {n} corrigidos desde então": "; {n} fixed since then",
+    "- **Ignorados no código (gate: ignore):** {n}": "- **Ignored in code (gate: ignore):** {n}",
+    "- **Em arquivos do .gitignore (não contam):** {n}": "- **In .gitignore'd files (don't count):** {n}",
+    "- **Ignorados por exceção:** {n}": "- **Ignored by exception:** {n}",
+    "- **Tempo total:** {s:.1f}s": "- **Total time:** {s:.1f}s",
+    "## Achados": "## Findings",
+    "| Severidade | Ferramenta | Regra | Local | Problema | Como corrigir |":
+        "| Severity | Tool | Rule | Location | Issue | How to fix |",
+    "também: {lista}": "also: {lista}",
+    "## Dependências vulneráveis (resumo)": "## Vulnerable dependencies (summary)",
+    "_Nenhum achado novo._": "_No new findings._",
+    "_Nenhum achado._": "_No findings._",
+    # --- texto para a IA ----------------------------------------------------- #
+    "O security gate PASSOU. Não há problemas bloqueantes.":
+        "The security gate PASSED. There are no blocking issues.",
+    "Há {n} aviso(s) não bloqueante(s) que podem ser revisados depois.":
+        "There are {n} non-blocking warning(s) that can be reviewed later.",
+    "O security gate REPROVOU porque um ou mais scanners não conseguiram rodar (modo estrito):":
+        "The security gate FAILED because one or more scanners could not run (strict mode):",
+    "Verifique se a ferramenta está instalada corretamente ou aumente o tempo limite (--timeout). "
+    "Não altere o código por causa disso.":
+        "Check that the tool is installed correctly or raise the time limit (--timeout). "
+        "Do not change the code because of this.",
+    "O security gate REPROVOU este código. Corrija os problemas abaixo.":
+        "The security gate FAILED this code. Fix the issues below.",
+    "Regras:": "Rules:",
+    "- Corrija apenas o necessário para resolver cada problema.":
+        "- Change only what is needed to fix each issue.",
+    "- Não altere funcionalidades que já estão funcionando.":
+        "- Do not change features that already work.",
+    "- Segredos (API keys, senhas) devem sair do código e ir para variáveis de ambiente (.env) "
+    "— e o .env deve estar no .gitignore.":
+        "- Secrets (API keys, passwords) must leave the code and go to environment variables "
+        "(.env) — and .env must be in .gitignore.",
+    "- Se um segredo real apareceu no código, avise que ele precisa ser revogado.":
+        "- If a real secret appeared in the code, say that it must be revoked.",
+    "- Só use '# gate: ignore REGRA (motivo)' se tiver CERTEZA de que é falso alarme, "
+    "e explique o motivo.":
+        "- Only use '# gate: ignore RULE (reason)' if you are SURE it is a false alarm, "
+        "and explain why.",
+    "- Entregue os arquivos alterados completos.": "- Return the changed files in full.",
+    "PROBLEMAS BLOQUEANTES ({n}):": "BLOCKING ISSUES ({n}):",
+    " em {local}": " at {local}",
+    "(mesmo problema, também apontado por: {lista})": "(same issue, also reported by: {lista})",
+    "Dica: {dica}": "Hint: {dica}",
+    "AVISOS NÃO BLOQUEANTES ({n}) — corrija se for simples:":
+        "NON-BLOCKING WARNINGS ({n}) — fix them if it is simple:",
+    "Depois de corrigir, rode de novo:": "After fixing, run again:",
+    "e repita até o resultado ser PASSOU.": "and repeat until the result is PASSED.",
+    "texto para a IA corrigir": "text for the AI to fix",
+    # --- HTML ---------------------------------------------------------------- #
+    "Relatório do Security Gate": "Security Gate Report",
+    "Crítico": "Critical",
+    "Alto": "High",
+    "Médio": "Medium",
+    "Baixo": "Low",
+    "Info": "Info",
+    "Achados por gravidade: {lista}": "Findings by severity: {lista}",
+    "{sev}: {n} achado(s) — {pct:.0f}% do total": "{sev}: {n} finding(s) — {pct:.0f}% of total",
+    "Nenhum problema bloqueante. Pode seguir para o próximo passo.":
+        "No blocking issues. Good to go to the next step.",
+    "Modo estrito: um ou mais scanners não conseguiram rodar.":
+        "Strict mode: one or more scanners could not run.",
+    "{n} problema(s) bloqueante(s). Corrija antes de seguir.":
+        "{n} blocking issue(s). Fix them before moving on.",
+    "Projeto": "Project",
+    "Data": "Date",
+    "Modo": "Mode",
+    "Política": "Policy",
+    "Scanners executados": "Scanners run",
+    "Pulados": "Skipped",
+    "Com erro": "Failed to run",
+    "{n} já existiam (não reprovam)": "{n} already known (don't fail)",
+    "; {n} corrigido(s) desde então": "; {n} fixed since then",
+    "Ignorados no código": "Ignored in code",
+    "Em arquivos do .gitignore": "In .gitignore'd files",
+    "Ignorados por exceção": "Ignored by exception",
+    "Achados": "Findings",
+    "Bloqueantes": "Blocking",
+    "Tempo total": "Total time",
+    "bloqueia": "blocks",
+    "Filtrar por scanner": "Filter by scanner",
+    "Todos os scanners": "All scanners",
+    "Buscar arquivo, regra, texto…": "Search file, rule, text…",
+    "Buscar": "Search",
+    "Mostrando {visiveis} de {total}": "Showing {visiveis} of {total}",
+    "Nenhum achado com esses filtros.": "No findings match these filters.",
+    "Nenhum achado novo.": "No new findings.",
+    "Nenhum achado.": "No findings.",
+    "Alguns scanners não conseguiram rodar — o resultado pode estar incompleto. "
+    "Use --strict para reprovar nesses casos.":
+        "Some scanners could not run — the result may be incomplete. "
+        "Use --strict to fail in these cases.",
+    "Achados por gravidade": "Findings by severity",
+    "Detalhes da execução": "Run details",
+    "Gerado pelo Security Gate — triagem automática de segurança. Não substitui revisão humana.":
+        "Generated by Security Gate — automated security triage. It does not replace human review.",
+    # --- progresso, avisos e erros ------------------------------------------- #
+    "aviso:": "warning:",
+    "erro:": "error:",
+    "saiu com código {codigo}": "exited with code {codigo}",
+    "scanner desconhecido '{nome}', ignorando. Opções: {opcoes}":
+        "unknown scanner '{nome}', ignoring it. Options: {opcoes}",
+    "não instalado": "not installed",
+    "não instalado — pulando": "not installed — skipping",
+    "em paralelo": "in parallel",
+    "um por vez": "one at a time",
+    "rodando {modo}: {lista}  (tempo limite: {s}s cada)":
+        "running {modo}: {lista}  (time limit: {s}s each)",
+    "pulado — {motivo}": "skipped — {motivo}",
+    "tempo esgotado: {s}s": "timed out: {s}s",
+    "tempo esgotado ({s}s)": "timed out ({s}s)",
+    "falhou ao executar — {erro}": "failed to run — {erro}",
+    "{n} achado(s) ({s:.1f}s)": "{n} finding(s) ({s:.1f}s)",
+    "salvo: {arquivo}": "saved: {arquivo}",
+    "nenhum arquivo .py mudou": "no .py file changed",
+    "nenhuma dependência mudou": "no dependency changed",
+    "sem requirements.txt para auditar": "no requirements.txt to audit",
+    "nenhum arquivo de dependências no projeto": "no dependency file in the project",
+    "sem saída": "no output",
+    "nenhum arquivo mudou": "no file changed",
+    " — o requirements.txt tem versões que não instalam juntas; o pip-audit precisa instalar "
+    "para auditar (o osv-scanner audita sem instalar)":
+        " — requirements.txt has versions that cannot be installed together; pip-audit needs to "
+        "install them to audit (osv-scanner audits without installing)",
+    "o modo --changed precisa do git instalado.": "--changed mode needs git installed.",
+    "'{pasta}' não é um repositório git (rode 'git init' ou use sem --changed).":
+        "'{pasta}' is not a git repository (run 'git init' or don't use --changed).",
+    "referência git inválida: '{ref}'.": "invalid git reference: '{ref}'.",
+    "Problemas que já existiam quando o baseline foi criado. Eles não reprovam o gate; "
+    "só problemas novos reprovam.":
+        "Issues that already existed when the baseline was created. They don't fail the gate; "
+        "only new issues do.",
+    "falta SUPABASE_URL ou a chave anon (veja --supabase-url / SUPABASE_ANON_KEY)":
+        "missing SUPABASE_URL or the anon key (see --supabase-url / SUPABASE_ANON_KEY)",
+    "URL do Supabase precisa ser https:// (recebi {url})": "the Supabase URL must be https:// (got {url})",
+    "essa é a chave secreta (service_role), que passa por cima do RLS: o teste não vale nada "
+    "com ela. Use a chave anon/publishable.":
+        "this is the secret key (service_role), which bypasses RLS: the test is meaningless "
+        "with it. Use the anon/publishable key.",
+    "o Supabase recusou a chave (HTTP {status}): confira a chave anon e se ela é deste projeto ({url})":
+        "Supabase rejected the key (HTTP {status}): check the anon key and that it belongs to "
+        "this project ({url})",
+    "nenhuma tabela ou bucket encontrado (nem no código, nem na API)":
+        "no table or bucket found (neither in the code nor in the API)",
+    "Já existe:": "Already exists:",
+    "(não sobrescrevi).": "(not overwritten).",
+    "Criado:": "Created:",
+    "security_gate.py já existe no projeto (mantive o que estava).":
+        "security_gate.py already exists in the project (kept it as is).",
+    "Faça commit desses arquivos e dê push: o GitHub passa a rodar o gate sozinho.":
+        "Commit these files and push: GitHub will run the gate on its own.",
+    "arquivo de configuração não encontrado: {arquivo}": "config file not found: {arquivo}",
+    "seu Python não lê .toml (precisa 3.11+ ou 'pip install tomli'). Ignorando {arquivo}.":
+        "your Python can't read .toml (needs 3.11+ or 'pip install tomli'). Ignoring {arquivo}.",
+    "erro lendo {arquivo}: {erro}. Ignorando.": "error reading {arquivo}: {erro}. Ignoring it.",
+    "Regras próprias (scanner custom):": "Built-in rules (custom scanner):",
+    "Regras de fluxo de dado (rodam dentro do semgrep):": "Data-flow rules (run inside semgrep):",
+    "Desligar todas: --no-taint ou semgrep_taint = false no security_gate.toml":
+        "Turn them all off: --no-taint or semgrep_taint = false in security_gate.toml",
+    'Para desligar uma: no security_gate.toml, [custom] disable = ["SG006"]':
+        'To turn one off: in security_gate.toml, [custom] disable = ["SG006"]',
+    "Para ignorar um caso só: comentário na linha  # gate: ignore SG001 (motivo)":
+        "To ignore a single case: comment on the line  # gate: ignore SG001 (reason)",
+    "{n} regras salvas em {arquivo}  (uso: semgrep scan --config {arquivo} .)":
+        "{n} rules saved to {arquivo}  (usage: semgrep scan --config {arquivo} .)",
+    "caminho não existe: {caminho}": "path does not exist: {caminho}",
+    "severidade inválida '{sev}'. Use: {lista}": "invalid severity '{sev}'. Use: {lista}",
+    "timeout/jobs precisam ser números.": "timeout/jobs must be numbers.",
+    "timeout e jobs precisam ser maiores que zero.": "timeout and jobs must be greater than zero.",
+    "usando configuração: {arquivo}": "using config: {arquivo}",
+    "Supabase ao vivo: {url} (só leitura, chave anon)": "Supabase live: {url} (read-only, anon key)",
+    "--baseline-create precisa analisar o projeto todo (não use junto com --changed).":
+        "--baseline-create needs to scan the whole project (don't use it with --changed).",
+    "Nenhum arquivo mudou desde '{ref}'.": "No file changed since '{ref}'.",
+    "(nada para analisar).": "(nothing to scan).",
+    "modo --changed: {n} arquivo(s) alterado(s) desde '{ref}'": "--changed mode: {n} file(s) changed since '{ref}'",
+    "Baseline criado:": "Baseline created:",
+    "{n} problema(s) registrado(s) como 'já existentes'. A partir de agora, só problemas NOVOS reprovam.":
+        "{n} issue(s) recorded as 'already known'. From now on, only NEW issues fail.",
+    "Atenção: scanners pulados não entraram no baseline: {lista}":
+        "Note: skipped scanners are not in the baseline: {lista}",
+    "usando baseline: {arquivo} ({n} problema(s) antigo(s))": "using baseline: {arquivo} ({n} known issue(s))",
+    "baseline inválido ({erro}); ignorando.": "invalid baseline ({erro}); ignoring it.",
+    "baseline não encontrado: {arquivo}": "baseline not found: {arquivo}",
+    "só arquivos alterados desde '{ref}' ({n} arquivo(s))": "only files changed since '{ref}' ({n} file(s))",
+    "Nenhum scanner rodou.": "No scanner ran.",
+    "Instale pelo menos um (ex: pip install bandit) ou verifique a opção --only.":
+        "Install at least one (e.g. pip install bandit) or check the --only option.",
+    # --- ajuda da linha de comando ------------------------------------------- #
+    "ARQUIVO": "FILE",
+    "PASTA": "FOLDER",
+    "REGRA": "RULE",
+    "SEG": "SEC",
+    "CHAVE": "KEY",
+    "Security Gate v{versao} — roda scanners de segurança e decide PASSOU/REPROVOU.":
+        "Security Gate v{versao} — runs security scanners and decides PASSED/FAILED.",
+    "pasta do projeto a escanear (padrão: pasta atual)": "project folder to scan (default: current folder)",
+    "idioma das mensagens: pt (padrão) ou en. Também: SECURITY_GATE_LANG ou lang no security_gate.toml":
+        "message language: pt (default) or en. Also: SECURITY_GATE_LANG or lang in security_gate.toml",
+    "severidades que REPROVAM (padrão: HIGH CRITICAL)": "severities that FAIL the gate (default: HIGH CRITICAL)",
+    "rodar só esses scanners (ex: --only custom bandit)": "run only these scanners (e.g. --only custom bandit)",
+    "pastas a ignorar. Sozinho (sem nomes) usa a lista padrão: {lista}":
+        "folders to skip. On its own (no names) uses the default list: {lista}",
+    "exceções: REGRA, REGRA:arquivo ou REGRA:arquivo:linha": "exceptions: RULE, RULE:file or RULE:file:line",
+    "analisa só arquivos alterados no git (padrão: desde o último commit; ex: --changed main)":
+        "scan only files changed in git (default: since the last commit; e.g. --changed main)",
+    "usa esse baseline (padrão: <projeto>/{nome} se existir)": "use this baseline (default: <project>/{nome} if it exists)",
+    "registra os problemas atuais como 'já existentes'": "record the current issues as 'already known'",
+    "ignora o baseline": "ignore the baseline",
+    "tempo máximo por scanner (padrão: {s}s)": "time limit per scanner (default: {s}s)",
+    "quantos scanners ao mesmo tempo (1 = um por vez)": "how many scanners at the same time (1 = one at a time)",
+    "reprova se algum scanner der erro ou estourar o tempo": "fail if any scanner errors or times out",
+    "salva relatório em JSON": "save a JSON report",
+    "salva relatório em Markdown": "save a Markdown report",
+    "salva relatório em HTML (gráfico, filtros e busca)": "save an HTML report (chart, filters and search)",
+    "salva no formato SARIF (VS Code / aba Security do GitHub)": "save in SARIF format (VS Code / GitHub Security tab)",
+    "cria o workflow do GitHub Actions (.github/workflows/security-gate.yml)":
+        "create the GitHub Actions workflow (.github/workflows/security-gate.yml)",
+    "gera texto pronto pra IA corrigir (sem arquivo = mostra na tela)":
+        "write a ready-to-paste text for an AI to fix (no file = print it)",
+    "mostra só o resultado final": "show only the final result",
+    "não junta o mesmo problema apontado por scanners diferentes":
+        "don't merge the same issue reported by different scanners",
+    "analisa também os arquivos que o .gitignore ignora": "also scan files ignored by .gitignore",
+    "arquivo de configuração (padrão: <projeto>/{nome})": "config file (default: <project>/{nome})",
+    "não ler o {nome}": "don't read {nome}",
+    "cria um {nome} de exemplo na pasta do projeto": "create an example {nome} in the project folder",
+    "testa o Supabase de verdade com a chave anon: quais tabelas e buckets um visitante consegue ler (só leitura)":
+        "test the real Supabase project with the anon key: which tables and buckets a visitor can read (read-only)",
+    "URL do projeto (padrão: SUPABASE_URL do ambiente ou do .env)":
+        "project URL (default: SUPABASE_URL from the environment or .env)",
+    "chave anon/publishable (padrão: SUPABASE_ANON_KEY do ambiente ou do .env)":
+        "anon/publishable key (default: SUPABASE_ANON_KEY from the environment or .env)",
+    "o semgrep não roda as regras de fluxo de dado do gate": "semgrep doesn't run the gate's data-flow rules",
+    "salva as regras de fluxo de dado num .yaml (para usar no semgrep direto)":
+        "save the data-flow rules to a .yaml (to use with semgrep directly)",
+    "lista as regras próprias (scanner custom)": "list the built-in rules (custom scanner)",
+    "testa a lógica do gate sem precisar dos scanners": "test the gate's logic without the scanners",
+    # --- mensagens dos achados (montadas com valores) ------------------------ #
+    " [arquivo de teste: era {sev}]": " [test file: was {sev}]",
+    "{pacote} {versao}: {vid} — dependência vulnerável": "{pacote} {versao}: {vid} — vulnerable dependency",
+    " (corrigido em {versoes})": " (fixed in {versoes})",
+    "Atualize {pacote} para {versao}.": "Upgrade {pacote} to {versao}.",
+    "Atualize {pacote} para {versao} ou mais nova.": "Upgrade {pacote} to {versao} or newer.",
+    "Atualize {pacote} para uma versão corrigida.": "Upgrade {pacote} to a fixed version.",
+    " Ela vem de outro pacote: atualize o pacote principal ou fixe {pacote}>={versao} no {arquivo}.":
+        " It comes from another package: upgrade the parent package or pin {pacote}>={versao} in {arquivo}.",
+    "segredo exposto: {regra}": "exposed secret: {regra}",
+    "Revogue o segredo no serviço de origem e mova para o .env.":
+        "Revoke the secret at the service that issued it and move it to .env.",
+    "Script de CDN sem integrity (SRI): {url} (se o CDN for invadido, o script falso roda no seu site)":
+        "CDN script without integrity (SRI): {url} (if the CDN is hacked, the fake script runs on your site)",
+    "Imagem base sem versão fixa ({imagem}): cada build pode trazer uma imagem diferente":
+        "Base image without a pinned version ({imagem}): each build may pull a different image",
+    "Segredo fixo no Dockerfile ({instr} {nome}): fica gravado na imagem e qualquer um com a imagem lê":
+        "Hardcoded secret in the Dockerfile ({instr} {nome}): it is baked into the image and anyone with the image can read it",
+    "Senha/segredo fixo no docker-compose ({nome})": "Hardcoded password/secret in docker-compose ({nome})",
+    "Action de terceiro presa por etiqueta, não por commit ({acao}): se a conta do autor for "
+    "invadida, a etiqueta passa a apontar para código malicioso":
+        "Third-party action pinned by tag, not by commit ({acao}): if the author's account is hacked, "
+        "the tag can be moved to malicious code",
+    "Tabela '{tabela}' sem RLS: com a chave anon, qualquer pessoa lê e altera os dados dela":
+        "Table '{tabela}' without RLS: with the anon key, anyone can read and change its data",
+    "Logo depois do create table: alter table {tabela} enable row level security; e crie policies "
+    "só para o que cada usuário pode ver. (Se você já ligou o RLS pelo painel, marque: -- gate: ignore SG023)":
+        "Right after create table: alter table {tabela} enable row level security; and create policies "
+        "only for what each user may see. (If you already enabled RLS in the dashboard, mark it: -- gate: ignore SG023)",
+    "RLS desligado na tabela '{tabela}' (fica aberta para a chave anon)":
+        "RLS disabled on table '{tabela}' (it is open to the anon key)",
+    "Policy em '{tabela}' deixa QUALQUER visitante gravar/alterar ({comando}) — using/with check (true)":
+        "Policy on '{tabela}' lets ANY visitor write/change data ({comando}) — using/with check (true)",
+    "Policy em '{tabela}' deixa qualquer visitante ler TODAS as linhas (using (true))":
+        "Policy on '{tabela}' lets any visitor read ALL rows (using (true))",
+    "Policy em '{tabela}' deixa qualquer usuário logado alterar ({comando}) os dados de TODOS":
+        "Policy on '{tabela}' lets any logged-in user change ({comando}) EVERYONE's data",
+    "{n} rota(s) POST/PUT/DELETE usam login por sessão (cookie) e não há proteção CSRF: outro site "
+    "pode fazer o navegador do usuário logado enviar ações":
+        "{n} POST/PUT/DELETE route(s) use session (cookie) login and there is no CSRF protection: another "
+        "site can make the logged-in user's browser send actions",
+    "Rota de login '{rota}' sem limite de tentativas (permite testar senhas sem parar)":
+        "Login route '{rota}' without an attempt limit (allows guessing passwords nonstop)",
+    "Qualquer visitante (chave anon) lê a tabela '{tabela}': {total} linha(s) visíveis, colunas: {colunas}":
+        "Any visitor (anon key) can read table '{tabela}': {total} visible row(s), columns: {colunas}",
+    ". Inclui dados sensíveis: {colunas}": ". Includes sensitive data: {colunas}",
+    "Ligue o RLS (alter table {tabela} enable row level security) e crie policies só para quem pode "
+    "ler (ex: using (auth.uid() = user_id)). Se a tabela é pública de propósito, ponha em [supabase] "
+    "public_tables no security_gate.toml.":
+        "Enable RLS (alter table {tabela} enable row level security) and create policies only for who may "
+        "read (e.g. using (auth.uid() = user_id)). If the table is public on purpose, add it to [supabase] "
+        "public_tables in security_gate.toml.",
+    "Qualquer visitante (chave anon) lista os arquivos do bucket '{bucket}'":
+        "Any visitor (anon key) can list the files in bucket '{bucket}'",
+    "Restrinja a policy de select em storage.objects (ex: só o dono: (storage.foldername(name))[1] = "
+    "auth.uid()::text). Se o bucket é público de propósito, ponha em [supabase] public_buckets no "
+    "security_gate.toml.":
+        "Restrict the select policy on storage.objects (e.g. owner only: (storage.foldername(name))[1] = "
+        "auth.uid()::text). If the bucket is public on purpose, add it to [supabase] public_buckets in "
+        "security_gate.toml.",
+    # --- mensagens fixas dos achados ----------------------------------------- #
+    ".env existe mas não está no .gitignore (senhas podem ir pro GitHub)":
+        ".env exists but is not in .gitignore (passwords can end up on GitHub)",
+    "Adicione a linha .env no arquivo .gitignore.": "Add a .env line to the .gitignore file.",
+    "pip install flask-wtf e: from flask_wtf.csrf import CSRFProtect; CSRFProtect(app) "
+    "(e {{ csrf_token() }} nos formulários). Mínimo: app.config['SESSION_COOKIE_SAMESITE'] = 'Lax'.":
+        "pip install flask-wtf and: from flask_wtf.csrf import CSRFProtect; CSRFProtect(app) "
+        "(and {{ csrf_token() }} in forms). At least: app.config['SESSION_COOKIE_SAMESITE'] = 'Lax'.",
+    "App Flask sem cabeçalhos de segurança (Content-Security-Policy, X-Frame-Options): fica mais "
+    "exposto a XSS e a ser embutido em sites falsos":
+        "Flask app without security headers (Content-Security-Policy, X-Frame-Options): more exposed "
+        "to XSS and to being embedded in fake sites",
+    "Use flask-talisman (Talisman(app)) ou um @app.after_request que defina X-Frame-Options: DENY "
+    "e Content-Security-Policy.":
+        "Use flask-talisman (Talisman(app)) or an @app.after_request that sets X-Frame-Options: DENY "
+        "and Content-Security-Policy.",
+    "pip install flask-limiter e: limiter = Limiter(get_remote_address, app=app); "
+    "@limiter.limit('5 per minute') na rota de login.":
+        "pip install flask-limiter and: limiter = Limiter(get_remote_address, app=app); "
+        "@limiter.limit('5 per minute') on the login route.",
+    "Container roda como root (falta USER no Dockerfile): uma falha no app vira controle total do container":
+        "Container runs as root (no USER in the Dockerfile): a bug in the app becomes full control of the container",
+    "Crie um usuário e troque: RUN useradd -m app  e depois  USER app.":
+        "Create a user and switch to it: RUN useradd -m app  and then  USER app.",
+    "pull_request_target + checkout do código da PR: o código de qualquer pessoa roda com os "
+    "segredos e permissão de escrita do repositório":
+        "pull_request_target + checkout of the PR code: anyone's code runs with the repository's "
+        "secrets and write permission",
+    "Use o evento pull_request (sem segredos) ou não faça checkout do código da PR nesse workflow.":
+        "Use the pull_request event (no secrets) or don't check out the PR code in this workflow.",
+    "Remova o 'disable row level security' e crie policies para o acesso necessário.":
+        "Remove the 'disable row level security' and create policies for the access you need.",
+    "Função SECURITY DEFINER sem search_path fixo (roda com poder de dono e pode ser enganada "
+    "por objetos de outro schema)":
+        "SECURITY DEFINER function without a fixed search_path (runs with owner rights and can be "
+        "tricked by objects in another schema)",
+    "Acrescente na função: set search_path = '' (e use nomes completos, ex. public.tabela).":
+        "Add to the function: set search_path = '' (and use full names, e.g. public.table).",
+    "Bucket do Storage criado como público (qualquer pessoa com o link baixa os arquivos)":
+        "Storage bucket created as public (anyone with the link can download the files)",
+    "Use public = false e gere links temporários (createSignedUrl). Público só para arquivos "
+    "feitos para todos verem.":
+        "Use public = false and generate temporary links (createSignedUrl). Public only for files "
+        "meant for everyone to see.",
+    "Fixe a versão na URL e adicione integrity=\"sha384-...\" crossorigin=\"anonymous\" (o hash está "
+    "no site do CDN, ex.: srihash.org), ou sirva o arquivo do seu próprio servidor.":
+        "Pin the version in the URL and add integrity=\"sha384-...\" crossorigin=\"anonymous\" (the hash "
+        "is on the CDN's site, e.g. srihash.org), or serve the file from your own server.",
+    "Container com acesso ao computador hospedeiro (privileged, docker.sock, rede/pid do host ou "
+    "SYS_ADMIN): fugir do container fica fácil":
+        "Container with access to the host machine (privileged, docker.sock, host network/pid or "
+        "SYS_ADMIN): escaping the container becomes easy",
+    "Tire essa opção; se precisar de uma permissão, dê só a capability específica "
+    "(cap_add: [NET_BIND_SERVICE]).":
+        "Remove this option; if you need a permission, grant only the specific capability "
+        "(cap_add: [NET_BIND_SERVICE]).",
+    "Use variável: SENHA: ${SENHA} e deixe o valor no .env (fora do git).":
+        "Use a variable: PASSWORD: ${PASSWORD} and keep the value in .env (out of git).",
+    "Texto que vem de PR/issue (título, corpo, branch) dentro de run: (injeção de comando no GitHub Actions)":
+        "Text from a PR/issue (title, body, branch) inside run: (command injection in GitHub Actions)",
+    "Passe por variável de ambiente: env: TITULO: ${{ github.event.issue.title }} e use \"$TITULO\" no script.":
+        "Pass it through an environment variable: env: TITLE: ${{ github.event.issue.title }} and use \"$TITLE\" in the script.",
+    "Use o hash do commit: uses: dono/action@<sha de 40 letras>  # v1.2.3 (o Dependabot atualiza).":
+        "Use the commit hash: uses: owner/action@<40-character sha>  # v1.2.3 (Dependabot keeps it updated).",
+    "Workflow com permissions: write-all (o token pode alterar tudo no repositório)":
+        "Workflow with permissions: write-all (the token can change everything in the repository)",
+    "Dê só o necessário: permissions: { contents: read } e libere o resto por job.":
+        "Grant only what's needed: permissions: { contents: read } and allow the rest per job.",
+    "Baixa um script da internet e executa direto (curl | sh)":
+        "Downloads a script from the internet and runs it directly (curl | sh)",
+    "Baixe o arquivo, confira o hash (sha256sum -c) e só depois execute.":
+        "Download the file, check its hash (sha256sum -c) and only then run it.",
+    "Baixe o arquivo, confira o hash (sha256sum -c) e só depois execute; ou use o pacote oficial "
+    "da distribuição.":
+        "Download the file, check its hash (sha256sum -c) and only then run it; or use the distro's "
+        "official package.",
+    "Passe na hora de rodar (docker run -e / secrets do serviço) ou no build com RUN --mount=type=secret.":
+        "Pass it at run time (docker run -e / the platform's secrets) or at build time with RUN --mount=type=secret.",
+    "Fixe a versão: FROM python:3.12-slim (ou pelo digest @sha256:...).":
+        "Pin the version: FROM python:3.12-slim (or by digest @sha256:...).",
+    "GRANT de escrita para anon/public (só é seguro com RLS ligado e policies restritas)":
+        "Write GRANT to anon/public (only safe with RLS on and strict policies)",
+    "Dê só o necessário (ex.: grant select ... to anon) e confira o RLS da tabela.":
+        "Grant only what's needed (e.g. grant select ... to anon) and check the table's RLS.",
+    "Rota de admin sem decorator de login aparente": "Admin route without an obvious login decorator",
+    "Proteja com @login_required (ou seu decorator de admin) logo abaixo do @app.route.":
+        "Protect it with @login_required (or your admin decorator) right below @app.route.",
+    "Troque (true) por uma condição, por exemplo: using (auth.uid() = user_id) e use 'to authenticated'.":
+        "Replace (true) with a condition, for example: using (auth.uid() = user_id) and use 'to authenticated'.",
+    "Se a tabela não é pública de propósito, use: to authenticated using (auth.uid() = user_id).":
+        "If the table is not public on purpose, use: to authenticated using (auth.uid() = user_id).",
+    "Limite ao dono da linha: using (auth.uid() = user_id) with check (auth.uid() = user_id).":
+        "Limit it to the row's owner: using (auth.uid() = user_id) with check (auth.uid() = user_id).",
+    "Recebe postMessage sem conferir de qual site veio (qualquer site que abrir sua página pode mandar comandos)":
+        "Receives postMessage without checking which site sent it (any site that opens your page can send commands)",
+    "No começo do ouvinte: if (event.origin !== 'https://site-confiavel.com') return;":
+        "At the start of the listener: if (event.origin !== 'https://trusted-site.com') return;",
+    "Chave service_role do Supabase dentro do front-end (dá acesso TOTAL ao banco pra qualquer visitante)":
+        "Supabase service_role key in the front-end (gives ANY visitor FULL access to the database)",
+    "Revogue/rotacione a chave no painel do Supabase. No front-end use só a chave anon com RLS ligado.":
+        "Revoke/rotate the key in the Supabase dashboard. In the front-end use only the anon key with RLS on.",
+    # --- regras de linha (LINE_RULES) ---------------------------------------- #
+    "Flask com debug=True (expõe console que executa código no servidor)":
+        "Flask with debug=True (exposes a console that runs code on the server)",
+    "Use debug=os.getenv('FLASK_DEBUG') == '1' e nunca ligue debug em produção.":
+        "Use debug=os.getenv('FLASK_DEBUG') == '1' and never turn debug on in production.",
+    "SECRET_KEY fixa no código (permite forjar sessões/cookies)":
+        "Hardcoded SECRET_KEY in the code (allows forging sessions/cookies)",
+    "Leia de variável de ambiente: app.secret_key = os.environ['SECRET_KEY'].":
+        "Read it from an environment variable: app.secret_key = os.environ['SECRET_KEY'].",
+    "Chave do Supabase escrita direto no código Python": "Supabase key written directly in Python code",
+    "Mova SUPABASE_URL e SUPABASE_KEY para o .env e use os.getenv().":
+        "Move SUPABASE_URL and SUPABASE_KEY to .env and use os.getenv().",
+    "SQL montado com f-string/concatenação (risco de SQL injection)":
+        "SQL built with an f-string/concatenation (SQL injection risk)",
+    "Use parâmetros: cursor.execute('... WHERE id = ?', (valor,)).":
+        "Use parameters: cursor.execute('... WHERE id = ?', (value,)).",
+    "render_template_string com texto montado (risco de SSTI: execução de código)":
+        "render_template_string with built text (SSTI risk: code execution)",
+    "Use render_template() com arquivo .html e passe dados como variáveis.":
+        "Use render_template() with an .html file and pass data as variables.",
+    "Uso de render_template_string (confira se não recebe dado do usuário)":
+        "Use of render_template_string (check that it doesn't receive user data)",
+    "Prefira render_template() com arquivo .html.": "Prefer render_template() with an .html file.",
+    "CORS aberto para qualquer site": "CORS open to any site",
+    "Restrinja: CORS(app, origins=['https://seu-dominio.com']).":
+        "Restrict it: CORS(app, origins=['https://your-domain.com']).",
+    "Cookie de sessão sem proteção (SECURE/HTTPONLY = False)":
+        "Session cookie without protection (SECURE/HTTPONLY = False)",
+    "Em produção use SESSION_COOKIE_SECURE = True e SESSION_COOKIE_HTTPONLY = True.":
+        "In production use SESSION_COOKIE_SECURE = True and SESSION_COOKIE_HTTPONLY = True.",
+    "Verificação de certificado SSL desligada (verify=False)":
+        "SSL certificate verification turned off (verify=False)",
+    "Remova verify=False; se for certificado próprio, aponte verify='caminho/ca.pem'.":
+        "Remove verify=False; for a self-signed certificate, point to verify='path/ca.pem'.",
+    "Filtro |safe no template (desliga a proteção contra XSS)":
+        "|safe filter in the template (turns off XSS protection)",
+    "Só use |safe em conteúdo que você mesmo gerou, nunca em texto do usuário.":
+        "Only use |safe on content you generated yourself, never on user text.",
+    "Chave de API (OpenAI/Gemini/Anthropic/Stripe) escrita no código":
+        "API key (OpenAI/Gemini/Anthropic/Stripe) written in the code",
+    "Revogue essa chave no painel do serviço, gere outra e guarde só no .env.":
+        "Revoke this key in the service's dashboard, create a new one and keep it only in .env.",
+    "Menção a service_role no front-end (essa chave nunca pode ir pro navegador)":
+        "service_role mentioned in the front-end (this key must never reach the browser)",
+    "No front-end use só a chave anon + RLS ligado; service_role fica no back-end.":
+        "In the front-end use only the anon key + RLS on; service_role stays in the back-end.",
+    "Comando do sistema montado com texto (risco de command injection)":
+        "System command built from text (command injection risk)",
+    "Use subprocess.run(['programa', arg1, arg2]) com lista e sem shell=True.":
+        "Use subprocess.run(['program', arg1, arg2]) with a list and without shell=True.",
+    "eval/exec com dado do usuário (executa qualquer código no servidor)":
+        "eval/exec with user data (runs any code on the server)",
+    "Nunca use eval/exec em dado externo; para números/listas use json.loads ou ast.literal_eval.":
+        "Never use eval/exec on external data; for numbers/lists use json.loads or ast.literal_eval.",
+    "Desserialização insegura (pickle/yaml.load podem executar código)":
+        "Unsafe deserialization (pickle/yaml.load can run code)",
+    "Use json para dados externos; para YAML use yaml.safe_load().":
+        "Use json for external data; for YAML use yaml.safe_load().",
+    "Verificação do JWT desligada (qualquer um forja um token válido)":
+        "JWT verification turned off (anyone can forge a valid token)",
+    "Valide sempre: jwt.decode(token, CHAVE, algorithms=['HS256']).":
+        "Always verify: jwt.decode(token, KEY, algorithms=['HS256']).",
+    "Redirect para endereço vindo do usuário (open redirect, usado em phishing)":
+        "Redirect to an address from the user (open redirect, used in phishing)",
+    "Só redirecione para caminhos internos: confira que começa com '/' e não com '//', ou use url_for().":
+        "Only redirect to internal paths: check that it starts with '/' and not '//', or use url_for().",
+    "Caminho de arquivo vindo do usuário (path traversal: lê qualquer arquivo do servidor)":
+        "File path from the user (path traversal: reads any file on the server)",
+    "Use send_from_directory(PASTA, secure_filename(nome)) ou uma lista de arquivos permitidos.":
+        "Use send_from_directory(FOLDER, secure_filename(name)) or a list of allowed files.",
+    "Use public: false e gere links temporários com createSignedUrl(). Público só para arquivos "
+    "feitos para todos verem (logo, fotos de produto).":
+        "Use public: false and generate temporary links with createSignedUrl(). Public only for files "
+        "meant for everyone to see (logo, product photos).",
+    "Chave secreta numa variável pública (NEXT_PUBLIC_/VITE_/REACT_APP_...): o build coloca o valor "
+    "no JavaScript que vai pro navegador":
+        "Secret key in a public variable (NEXT_PUBLIC_/VITE_/REACT_APP_...): the build puts the value "
+        "in the JavaScript sent to the browser",
+    "Tire o prefixo público: o segredo só pode ser lido no servidor (API route, server action, "
+    "Edge Function). No navegador use só a chave anon.":
+        "Remove the public prefix: the secret may only be read on the server (API route, server action, "
+        "Edge Function). In the browser use only the anon key.",
+    "HTML montado com dado dinâmico e inserido na página sem limpar (risco de XSS)":
+        "HTML built with dynamic data and inserted into the page without sanitizing (XSS risk)",
+    "Mostre texto com textContent / {variavel} (o React e o Vue já escapam). Se precisar mesmo de "
+    "HTML, limpe antes: DOMPurify.sanitize(html).":
+        "Show text with textContent / {variable} (React and Vue already escape it). If you really need "
+        "HTML, sanitize it first: DOMPurify.sanitize(html).",
+    "eval / new Function / setTimeout com texto no front-end (executa código montado como texto; "
+    "se tiver dado do usuário, vira XSS)":
+        "eval / new Function / setTimeout with text in the front-end (runs code built as text; "
+        "with user data it becomes XSS)",
+    "Para dados use JSON.parse(); no setTimeout passe uma função: setTimeout(() => fazer(), 1000).":
+        "For data use JSON.parse(); in setTimeout pass a function: setTimeout(() => doIt(), 1000).",
+    "Token/senha guardado no localStorage (qualquer XSS na página consegue ler e roubar a sessão)":
+        "Token/password stored in localStorage (any XSS on the page can read it and steal the session)",
+    "Prefira cookie HttpOnly + Secure + SameSite feito pelo servidor. Se usar o cliente do Supabase, "
+    "deixe ele cuidar da sessão e nunca guarde senha.":
+        "Prefer an HttpOnly + Secure + SameSite cookie set by the server. If you use the Supabase client, "
+        "let it handle the session and never store passwords.",
+    "postMessage com destino '*' (qualquer site que abrir ou embutir sua página recebe a mensagem)":
+        "postMessage with target '*' (any site that opens or embeds your page receives the message)",
+    "Diga o site de destino: janela.postMessage(dados, 'https://seu-dominio.com').":
+        "Name the target site: win.postMessage(data, 'https://your-domain.com').",
+    "Redireciona para endereço que veio da URL (?next=, ?redirect=): open redirect, usado em phishing":
+        "Redirects to an address taken from the URL (?next=, ?redirect=): open redirect, used in phishing",
+    "Só aceite caminhos internos: confira que começa com '/' e não com '//' (ou compare com uma "
+    "lista de destinos permitidos).":
+        "Only accept internal paths: check that it starts with '/' and not '//' (or compare against a "
+        "list of allowed destinations).",
+    "Requisição sem criptografia (http:// ou ws://) a partir do front-end":
+        "Unencrypted request (http:// or ws://) from the front-end",
+    "Use https:// e wss://. O navegador bloqueia http:// em página https, e na rede o conteúdo pode "
+    "ser lido ou trocado.":
+        "Use https:// and wss://. Browsers block http:// on https pages, and on the network the content "
+        "can be read or changed.",
+    "Source maps públicos no build de produção (qualquer um vê o código-fonte original do front-end)":
+        "Public source maps in the production build (anyone can see the original front-end source code)",
+    "Desligue (false) ou use sourcemap: 'hidden' e mande os .map só para o serviço de erros (Sentry etc.).":
+        "Turn them off (false) or use sourcemap: 'hidden' and send the .map files only to the error service (Sentry etc.).",
+    "Upload salvo com o nome enviado pelo usuário (sem secure_filename)":
+        "Upload saved with the name sent by the user (no secure_filename)",
+    "from werkzeug.utils import secure_filename; arquivo.save(os.path.join(PASTA, "
+    "secure_filename(arquivo.filename))).":
+        "from werkzeug.utils import secure_filename; file.save(os.path.join(FOLDER, "
+        "secure_filename(file.filename))).",
+    # --- descrição das regras (--list-rules / SARIF) ------------------------- #
+    "Chave service_role do Supabase dentro do front-end": "Supabase service_role key in the front-end",
+    ".env existe mas não está no .gitignore": ".env exists but is not in .gitignore",
+    "Tabela do Supabase sem RLS (row level security) ligado": "Supabase table without RLS (row level security) enabled",
+    "RLS desligado numa tabela (disable row level security)": "RLS turned off on a table (disable row level security)",
+    "Policy do RLS aberta para todos (using (true))": "RLS policy open to everyone (using (true))",
+    "Função SECURITY DEFINER sem search_path fixo": "SECURITY DEFINER function without a fixed search_path",
+    "GRANT de escrita para anon/public": "Write GRANT to anon/public",
+    "Rotas POST com login por sessão e sem proteção CSRF": "POST routes with session login and no CSRF protection",
+    "Rota de login sem limite de tentativas": "Login route without an attempt limit",
+    "App Flask sem cabeçalhos de segurança (CSP / X-Frame-Options)":
+        "Flask app without security headers (CSP / X-Frame-Options)",
+    "Recebe postMessage sem conferir de qual site veio (event.origin)":
+        "Receives postMessage without checking the sender (event.origin)",
+    "Script de CDN sem integrity (SRI)": "CDN script without integrity (SRI)",
+    "Container roda como root (Dockerfile sem USER)": "Container runs as root (Dockerfile without USER)",
+    "Segredo fixo no Dockerfile (ENV/ARG) ou no docker-compose":
+        "Hardcoded secret in the Dockerfile (ENV/ARG) or docker-compose",
+    "Baixa script da internet e executa direto (curl | sh)":
+        "Downloads a script from the internet and runs it directly (curl | sh)",
+    "Imagem base do Dockerfile sem versão fixa (:latest)": "Dockerfile base image without a pinned version (:latest)",
+    "Container com acesso ao hospedeiro (privileged, docker.sock, host)":
+        "Container with access to the host (privileged, docker.sock, host)",
+    "GitHub Actions: pull_request_target com checkout do código da PR":
+        "GitHub Actions: pull_request_target with checkout of the PR code",
+    "GitHub Actions: texto de PR/issue dentro de run: (injeção de comando)":
+        "GitHub Actions: PR/issue text inside run: (command injection)",
+    "GitHub Actions: action de terceiro sem hash de commit": "GitHub Actions: third-party action without a commit hash",
+    "GitHub Actions: permissions: write-all": "GitHub Actions: permissions: write-all",
+    "Supabase ao vivo: visitante (chave anon) lê a tabela (CRITICAL se tem dado sensível)":
+        "Supabase live: a visitor (anon key) can read the table (CRITICAL with sensitive data)",
+    "Supabase ao vivo: visitante (chave anon) lista os arquivos do bucket":
+        "Supabase live: a visitor (anon key) can list the bucket's files",
+    # --- regras de fluxo de dado (semgrep) ----------------------------------- #
+    "SQL injection: dado da requisição chega na consulta SQL montada como texto.":
+        "SQL injection: request data reaches an SQL query built as text.",
+    "Use parâmetros: cursor.execute(\"... WHERE id = %s\", (valor,)) ou o ORM.":
+        "Use parameters: cursor.execute(\"... WHERE id = %s\", (value,)) or the ORM.",
+    "Injeção de comando (command injection): dado da requisição chega no shell.":
+        "Command injection: request data reaches the shell.",
+    "Passe uma lista sem shell: subprocess.run([\"prog\", valor]); nunca shell=True com dado do usuário.":
+        "Pass a list without a shell: subprocess.run([\"prog\", value]); never shell=True with user data.",
+    "Template injection (SSTI): dado da requisição vira o próprio template.":
+        "Template injection (SSTI): request data becomes the template itself.",
+    "Use render_template(\"arquivo.html\", valor=valor): o dado vai como variável, não como template.":
+        "Use render_template(\"file.html\", value=value): the data goes in as a variable, not as the template.",
+    "Path traversal: dado da requisição decide o caminho do arquivo aberto (../../etc/passwd).":
+        "Path traversal: request data decides the path of the opened file (../../etc/passwd).",
+    "Use send_from_directory(PASTA, nome) ou secure_filename(nome) antes de montar o caminho.":
+        "Use send_from_directory(FOLDER, name) or secure_filename(name) before building the path.",
+    "SSRF: dado da requisição decide a URL que o servidor acessa.":
+        "SSRF: request data decides the URL the server fetches.",
+    "Não aceite a URL inteira do usuário: use uma lista de domínios permitidos e bloqueie IPs internos.":
+        "Don't accept the whole URL from the user: use an allow-list of domains and block internal IPs.",
+    "Open redirect: dado da requisição decide para onde o usuário é redirecionado.":
+        "Open redirect: request data decides where the user is redirected.",
+    "Redirecione só para rotas internas (url_for) ou confira o destino numa lista permitida.":
+        "Only redirect to internal routes (url_for) or check the destination against an allow-list.",
+    "Execução de código (eval/exec): dado da requisição é executado como Python.":
+        "Code execution (eval/exec): request data is run as Python.",
+    "Nunca rode eval/exec com dado do usuário; para números use int()/float(), para dados ast.literal_eval.":
+        "Never run eval/exec on user data; for numbers use int()/float(), for data ast.literal_eval.",
+    "Desserialização insegura: dado da requisição chega em pickle/yaml.load.":
+        "Unsafe deserialization: request data reaches pickle/yaml.load.",
+    "Use json.loads, ou yaml.safe_load; pickle só com dado que você mesmo gerou.":
+        "Use json.loads or yaml.safe_load; pickle only with data you generated yourself.",
+    "Use parâmetros: db.query(\"... WHERE id = $1\", [valor]) ou o query builder do ORM.":
+        "Use parameters: db.query(\"... WHERE id = $1\", [value]) or the ORM's query builder.",
+    "Use execFile/spawn com lista de argumentos (sem shell); nunca exec() com dado do usuário.":
+        "Use execFile/spawn with an argument list (no shell); never exec() with user data.",
+    "Path traversal: dado da requisição decide o caminho do arquivo (../../etc/passwd).":
+        "Path traversal: request data decides the file path (../../etc/passwd).",
+    "Use path.basename(nome) e confira que o caminho final fica dentro da pasta permitida.":
+        "Use path.basename(name) and check that the final path stays inside the allowed folder.",
+    "Redirecione só para caminhos internos (começando com /, sem //) ou para uma lista permitida.":
+        "Only redirect to internal paths (starting with /, not //) or to an allow-list.",
+    "Execução de código (eval): dado da requisição é executado como JavaScript.":
+        "Code execution (eval): request data is run as JavaScript.",
+    "Nunca use eval/new Function/vm com dado do usuário; para dados use JSON.parse.":
+        "Never use eval/new Function/vm with user data; for data use JSON.parse.",
+    "XSS refletido: dado da requisição volta na resposta HTML sem escapar.":
+        "Reflected XSS: request data comes back in the HTML response without escaping.",
+    "Responda com res.json(...) ou escape o texto (escape-html) antes de res.send.":
+        "Respond with res.json(...) or escape the text (escape-html) before res.send.",
+    "NoSQL injection: dado da requisição vai direto no filtro do Mongo ({\"$ne\": null} passa o login).":
+        "NoSQL injection: request data goes straight into the Mongo filter ({\"$ne\": null} bypasses the login).",
+    "Converta para texto antes (String(valor)) ou use express-mongo-sanitize.":
+        "Convert it to text first (String(value)) or use express-mongo-sanitize.",
+    "Injeção no filtro do Supabase: dado da requisição montado no texto do .or()/.filter().":
+        "Supabase filter injection: request data is built into the text of .or()/.filter().",
+    "Use os filtros separados (.eq(\"coluna\", valor)) em vez de montar o texto do .or().":
+        "Use separate filters (.eq(\"column\", value)) instead of building the .or() text.",
+}
 
 
 # =========================================================================== #
@@ -4005,72 +4988,91 @@ def _cfg_get(cfg: dict, key: str, default=None):
     return (cfg.get("gate") or {}).get(key, default)
 
 
+def _lang_da_linha_de_comando(argv: list[str]) -> str:
+    """--lang en / --lang=en (lido antes do argparse, para a ajuda já sair traduzida)."""
+    for i, a in enumerate(argv):
+        if a == "--lang" and i + 1 < len(argv):
+            return argv[i + 1].lower()
+        if a.startswith("--lang="):
+            return a.split("=", 1)[1].lower()
+    return ""
+
+
 def main() -> int:
     global _QUIET
+    lang_cli = _lang_da_linha_de_comando(sys.argv[1:])
+    lang_env = os.environ.get("SECURITY_GATE_LANG", "").lower()
+    set_lang(lang_cli or lang_env or "pt")
+    arq, sev, pasta = T("ARQUIVO"), "SEV", T("PASTA")
     parser = argparse.ArgumentParser(
-        description=f"Security Gate v{__version__} — roda scanners de segurança e decide PASSOU/REPROVOU."
+        description=T("Security Gate v{versao} — roda scanners de segurança e decide PASSOU/REPROVOU.",
+                      versao=__version__)
     )
     parser.add_argument("path", nargs="?", default=".",
-                        help="pasta do projeto a escanear (padrão: pasta atual)")
-    parser.add_argument("--fail-on", nargs="+", default=None, metavar="SEV",
-                        help="severidades que REPROVAM (padrão: HIGH CRITICAL)")
+                        help=T("pasta do projeto a escanear (padrão: pasta atual)"))
+    parser.add_argument("--lang", choices=LANGS, default=None,
+                        help=T("idioma das mensagens: pt (padrão) ou en. Também: "
+                               "SECURITY_GATE_LANG ou lang no security_gate.toml"))
+    parser.add_argument("--fail-on", nargs="+", default=None, metavar=sev,
+                        help=T("severidades que REPROVAM (padrão: HIGH CRITICAL)"))
     parser.add_argument("--only", nargs="+", default=None, metavar="SCANNER",
-                        help="rodar só esses scanners (ex: --only custom bandit)")
-    parser.add_argument("--exclude", nargs="*", default=None, metavar="PASTA",
-                        help="pastas a ignorar. Sozinho (sem nomes) usa a lista padrão: "
-                             + ", ".join(DEFAULT_EXCLUDES))
-    parser.add_argument("--ignore", nargs="+", default=None, metavar="REGRA",
-                        help="exceções: REGRA, REGRA:arquivo ou REGRA:arquivo:linha")
+                        help=T("rodar só esses scanners (ex: --only custom bandit)"))
+    parser.add_argument("--exclude", nargs="*", default=None, metavar=pasta,
+                        help=T("pastas a ignorar. Sozinho (sem nomes) usa a lista padrão: {lista}",
+                               lista=", ".join(DEFAULT_EXCLUDES)))
+    parser.add_argument("--ignore", nargs="+", default=None, metavar=T("REGRA"),
+                        help=T("exceções: REGRA, REGRA:arquivo ou REGRA:arquivo:linha"))
     parser.add_argument("--changed", nargs="?", const="HEAD", default=None, metavar="REF",
-                        help="analisa só arquivos alterados no git (padrão: desde o último "
-                             "commit; ex: --changed main)")
-    parser.add_argument("--baseline", metavar="ARQUIVO",
-                        help=f"usa esse baseline (padrão: <projeto>/{BASELINE_NAME} se existir)")
-    parser.add_argument("--baseline-create", nargs="?", const="", default=None, metavar="ARQUIVO",
-                        help="registra os problemas atuais como 'já existentes'")
-    parser.add_argument("--no-baseline", action="store_true", help="ignora o baseline")
-    parser.add_argument("--timeout", type=int, default=None, metavar="SEG",
-                        help=f"tempo máximo por scanner (padrão: {DEFAULT_TIMEOUT}s)")
+                        help=T("analisa só arquivos alterados no git (padrão: desde o último "
+                               "commit; ex: --changed main)"))
+    parser.add_argument("--baseline", metavar=arq,
+                        help=T("usa esse baseline (padrão: <projeto>/{nome} se existir)",
+                               nome=BASELINE_NAME))
+    parser.add_argument("--baseline-create", nargs="?", const="", default=None, metavar=arq,
+                        help=T("registra os problemas atuais como 'já existentes'"))
+    parser.add_argument("--no-baseline", action="store_true", help=T("ignora o baseline"))
+    parser.add_argument("--timeout", type=int, default=None, metavar=T("SEG"),
+                        help=T("tempo máximo por scanner (padrão: {s}s)", s=DEFAULT_TIMEOUT))
     parser.add_argument("--jobs", type=int, default=None, metavar="N",
-                        help="quantos scanners ao mesmo tempo (1 = um por vez)")
+                        help=T("quantos scanners ao mesmo tempo (1 = um por vez)"))
     parser.add_argument("--strict", action="store_true",
-                        help="reprova se algum scanner der erro ou estourar o tempo")
-    parser.add_argument("--report-json", metavar="ARQUIVO", help="salva relatório em JSON")
-    parser.add_argument("--report-md", metavar="ARQUIVO", help="salva relatório em Markdown")
-    parser.add_argument("--report-html", metavar="ARQUIVO",
-                        help="salva relatório em HTML (gráfico, filtros e busca)")
-    parser.add_argument("--sarif", metavar="ARQUIVO",
-                        help="salva no formato SARIF (VS Code / aba Security do GitHub)")
+                        help=T("reprova se algum scanner der erro ou estourar o tempo"))
+    parser.add_argument("--report-json", metavar=arq, help=T("salva relatório em JSON"))
+    parser.add_argument("--report-md", metavar=arq, help=T("salva relatório em Markdown"))
+    parser.add_argument("--report-html", metavar=arq,
+                        help=T("salva relatório em HTML (gráfico, filtros e busca)"))
+    parser.add_argument("--sarif", metavar=arq,
+                        help=T("salva no formato SARIF (VS Code / aba Security do GitHub)"))
     parser.add_argument("--init-ci", action="store_true",
-                        help="cria o workflow do GitHub Actions (.github/workflows/security-gate.yml)")
-    parser.add_argument("--ai-prompt", nargs="?", const="-", default=None, metavar="ARQUIVO",
-                        help="gera texto pronto pra IA corrigir (sem arquivo = mostra na tela)")
-    parser.add_argument("--quiet", action="store_true", help="mostra só o resultado final")
+                        help=T("cria o workflow do GitHub Actions (.github/workflows/security-gate.yml)"))
+    parser.add_argument("--ai-prompt", nargs="?", const="-", default=None, metavar=arq,
+                        help=T("gera texto pronto pra IA corrigir (sem arquivo = mostra na tela)"))
+    parser.add_argument("--quiet", action="store_true", help=T("mostra só o resultado final"))
     parser.add_argument("--no-group", action="store_true",
-                        help="não junta o mesmo problema apontado por scanners diferentes")
+                        help=T("não junta o mesmo problema apontado por scanners diferentes"))
     parser.add_argument("--no-gitignore", action="store_true",
-                        help="analisa também os arquivos que o .gitignore ignora")
-    parser.add_argument("--config", metavar="ARQUIVO",
-                        help=f"arquivo de configuração (padrão: <projeto>/{CONFIG_NAME})")
+                        help=T("analisa também os arquivos que o .gitignore ignora"))
+    parser.add_argument("--config", metavar=arq,
+                        help=T("arquivo de configuração (padrão: <projeto>/{nome})", nome=CONFIG_NAME))
     parser.add_argument("--no-config", action="store_true",
-                        help=f"não ler o {CONFIG_NAME}")
+                        help=T("não ler o {nome}", nome=CONFIG_NAME))
     parser.add_argument("--init-config", action="store_true",
-                        help=f"cria um {CONFIG_NAME} de exemplo na pasta do projeto")
+                        help=T("cria um {nome} de exemplo na pasta do projeto", nome=CONFIG_NAME))
     parser.add_argument("--supabase-live", action="store_true",
-                        help="testa o Supabase de verdade com a chave anon: quais tabelas e buckets "
-                             "um visitante consegue ler (só leitura)")
+                        help=T("testa o Supabase de verdade com a chave anon: quais tabelas e buckets "
+                               "um visitante consegue ler (só leitura)"))
     parser.add_argument("--supabase-url", metavar="URL",
-                        help="URL do projeto (padrão: SUPABASE_URL do ambiente ou do .env)")
-    parser.add_argument("--supabase-key", metavar="CHAVE",
-                        help="chave anon/publishable (padrão: SUPABASE_ANON_KEY do ambiente ou do .env)")
+                        help=T("URL do projeto (padrão: SUPABASE_URL do ambiente ou do .env)"))
+    parser.add_argument("--supabase-key", metavar=T("CHAVE"),
+                        help=T("chave anon/publishable (padrão: SUPABASE_ANON_KEY do ambiente ou do .env)"))
     parser.add_argument("--no-taint", action="store_true",
-                        help="o semgrep não roda as regras de fluxo de dado do gate")
-    parser.add_argument("--export-semgrep-rules", metavar="ARQUIVO",
-                        help="salva as regras de fluxo de dado num .yaml (para usar no semgrep direto)")
+                        help=T("o semgrep não roda as regras de fluxo de dado do gate"))
+    parser.add_argument("--export-semgrep-rules", metavar=arq,
+                        help=T("salva as regras de fluxo de dado num .yaml (para usar no semgrep direto)"))
     parser.add_argument("--list-rules", action="store_true",
-                        help="lista as regras próprias (scanner custom)")
+                        help=T("lista as regras próprias (scanner custom)"))
     parser.add_argument("--self-test", action="store_true",
-                        help="testa a lógica do gate sem precisar dos scanners")
+                        help=T("testa a lógica do gate sem precisar dos scanners"))
     parser.add_argument("--version", action="version", version=f"security_gate {__version__}")
     args = parser.parse_args()
 
@@ -4080,13 +5082,13 @@ def main() -> int:
         return list_rules()
     if args.export_semgrep_rules:
         save_text(args.export_semgrep_rules, semgrep_taint_yaml() + "\n")
-        print(f"{len(TAINT_RULES)} regras salvas em {args.export_semgrep_rules}  "
-              f"(uso: semgrep scan --config {args.export_semgrep_rules} .)")
+        print(T("{n} regras salvas em {arquivo}  (uso: semgrep scan --config {arquivo} .)",
+                n=len(TAINT_RULES), arquivo=args.export_semgrep_rules))
         return 0
 
     alvo = Path(args.path)
     if not alvo.exists():
-        print(f"{C.RED}erro:{C.END} caminho não existe: {alvo}")
+        print(f"{C.RED}{T('erro:')}{C.END} " + T("caminho não existe: {caminho}", caminho=alvo))
         return 2
 
     if args.init_config:
@@ -4096,11 +5098,15 @@ def main() -> int:
 
     # --- configuração: linha de comando > security_gate.toml > padrão ------ #
     cfg, cfg_path = ({}, "") if args.no_config else load_config(str(alvo), args.config)
+    # idioma: --lang > SECURITY_GATE_LANG > lang no toml > português
+    if not (args.lang or lang_env) and _cfg_get(cfg, "lang"):
+        set_lang(str(_cfg_get(cfg, "lang")).lower())
 
     fail_on = args.fail_on or _cfg_get(cfg, "fail_on") or DEFAULT_FAIL_ON
     for s in fail_on:
         if str(s).upper() not in SEVERITY_ORDER:
-            print(f"{C.RED}erro:{C.END} severidade inválida '{s}'. Use: {', '.join(SEVERITY_ORDER)}")
+            print(f"{C.RED}{T('erro:')}{C.END} " + T("severidade inválida '{sev}'. Use: {lista}",
+                                          sev=s, lista=", ".join(SEVERITY_ORDER)))
             return 2
     fail_on = [str(s).upper() for s in fail_on]
 
@@ -4134,10 +5140,10 @@ def main() -> int:
         timeout = int(timeout)
         jobs = int(jobs) if jobs is not None else None
     except (TypeError, ValueError):
-        print(f"{C.RED}erro:{C.END} timeout/jobs precisam ser números.")
+        print(f"{C.RED}{T('erro:')}{C.END} " + T("timeout/jobs precisam ser números."))
         return 2
     if timeout <= 0 or (jobs is not None and jobs <= 0):
-        print(f"{C.RED}erro:{C.END} timeout e jobs precisam ser maiores que zero.")
+        print(f"{C.RED}{T('erro:')}{C.END} " + T("timeout e jobs precisam ser maiores que zero."))
         return 2
 
     _QUIET = args.quiet or bool(_cfg_get(cfg, "quiet", False))
@@ -4146,7 +5152,7 @@ def main() -> int:
     _CUSTOM_DISABLED.update(str(x) for x in ((cfg.get("custom") or {}).get("disable", []) or []))
 
     if cfg_path:
-        log(f"{C.GRAY}[gate] usando configuração: {cfg_path}{C.END}")
+        log(f"{C.GRAY}[gate] {T('usando configuração: {arquivo}', arquivo=cfg_path)}{C.END}")
 
     taint = not args.no_taint and bool(_cfg_get(cfg, "semgrep_taint", True))
     ctx = ScanContext(root=str(alvo), excludes=excludes, timeout=timeout, semgrep_taint=taint)
@@ -4165,27 +5171,29 @@ def main() -> int:
         if only and "supabase-live" not in only:
             only = [*only, "supabase-live"]
         if ctx.supabase_url:
-            log(f"{C.GRAY}[gate] Supabase ao vivo: {ctx.supabase_url} (só leitura, chave anon){C.END}")
+            log(f"{C.GRAY}[gate] " + T("Supabase ao vivo: {url} (só leitura, chave anon)",
+                                       url=ctx.supabase_url) + C.END)
     if not args.no_gitignore and bool(_cfg_get(cfg, "gitignore", True)):
         ctx.gitignored = git_ignored_paths(str(alvo))
 
     # --- modo --changed ------------------------------------------------------ #
     if args.changed is not None:
         if args.baseline_create is not None:
-            print(f"{C.RED}erro:{C.END} --baseline-create precisa analisar o projeto todo "
-                  f"(não use junto com --changed).")
+            print(f"{C.RED}{T('erro:')}{C.END} " + T("--baseline-create precisa analisar o projeto todo "
+                                          "(não use junto com --changed)."))
             return 2
         try:
             ctx.changed = git_changed_files(str(alvo), args.changed, excludes)
         except GateError as e:
-            print(f"{C.RED}erro:{C.END} {e}")
+            print(f"{C.RED}{T('erro:')}{C.END} " + str(e))
             return 2
         if not ctx.changed:
-            print(f"Nenhum arquivo mudou desde '{args.changed}'. "
-                  f"RESULTADO: {C.GREEN}{C.BOLD}✔ PASSOU{C.END} (nada para analisar).")
+            print(T("Nenhum arquivo mudou desde '{ref}'.", ref=args.changed)
+                  + f" {T('RESULTADO:')} {C.GREEN}{C.BOLD}✔ {T('PASSOU')}{C.END} "
+                  + T("(nada para analisar)."))
             return 0
-        log(f"{C.GRAY}[gate] modo --changed: {len(ctx.changed)} arquivo(s) "
-            f"alterado(s) desde '{args.changed}'{C.END}")
+        log(f"{C.GRAY}[gate] " + T("modo --changed: {n} arquivo(s) alterado(s) desde '{ref}'",
+                                   n=len(ctx.changed), ref=args.changed) + C.END)
 
     # --- criar baseline ------------------------------------------------------ #
     if args.baseline_create is not None:
@@ -4194,12 +5202,12 @@ def main() -> int:
         # sem agrupar: o baseline guarda um item por scanner
         result = run_gate(ctx, fail_on, only, ignore, None, strict, jobs, group=False)
         save_baseline(destino, result.findings, LineCache(str(alvo)))
-        print(f"\n{C.GREEN}Baseline criado:{C.END} {destino}")
-        print(f"  {len(result.findings)} problema(s) registrado(s) como 'já existentes'. "
-              f"A partir de agora, só problemas NOVOS reprovam.")
+        print(f"\n{C.GREEN}{T('Baseline criado:')}{C.END} {destino}")
+        print("  " + T("{n} problema(s) registrado(s) como 'já existentes'. "
+                       "A partir de agora, só problemas NOVOS reprovam.", n=len(result.findings)))
         if result.skipped:
-            print(f"{C.GRAY}  Atenção: scanners pulados não entraram no baseline: "
-                  f"{', '.join(result.skipped)}{C.END}")
+            print(f"{C.GRAY}  " + T("Atenção: scanners pulados não entraram no baseline: {lista}",
+                                    lista=", ".join(result.skipped)) + C.END)
         return 0
 
     # --- carregar baseline --------------------------------------------------- #
@@ -4214,19 +5222,19 @@ def main() -> int:
             try:
                 baseline = load_baseline(str(candidato))
                 baseline_path = str(candidato)
-                log(f"{C.GRAY}[gate] usando baseline: {candidato} "
-                    f"({sum(baseline.values())} problema(s) antigo(s)){C.END}")
+                log(f"{C.GRAY}[gate] " + T("usando baseline: {arquivo} ({n} problema(s) antigo(s))",
+                                           arquivo=candidato, n=sum(baseline.values())) + C.END)
             except Exception as e:  # noqa: BLE001
-                print(f"{C.YELLOW}aviso:{C.END} baseline inválido ({e}); ignorando.")
+                print(f"{C.YELLOW}{T('aviso:')}{C.END} " + T("baseline inválido ({erro}); ignorando.", erro=e))
         elif explicito:
-            print(f"{C.YELLOW}aviso:{C.END} baseline não encontrado: {candidato}")
+            print(f"{C.YELLOW}{T('aviso:')}{C.END} " + T("baseline não encontrado: {arquivo}", arquivo=candidato))
 
     agrupar = not args.no_group and bool(_cfg_get(cfg, "group", True))
     result = run_gate(ctx, fail_on, only, ignore, baseline, strict, jobs, group=agrupar)
     result.baseline_file = baseline_path
     if ctx.changed is not None:
-        result.changed_info = (f"só arquivos alterados desde '{args.changed}' "
-                               f"({len(ctx.changed)} arquivo(s))")
+        result.changed_info = T("só arquivos alterados desde '{ref}' ({n} arquivo(s))",
+                                ref=args.changed, n=len(ctx.changed))
     print_report(result, fail_on)
 
     rerun = f'python security_gate.py "{alvo}"' + (f" --changed {args.changed}"
@@ -4242,14 +5250,14 @@ def main() -> int:
     if ai_prompt:
         prompt = to_ai_prompt(result, rerun)
         if ai_prompt == "-":
-            print(f"\n{C.CYAN}--- texto para a IA corrigir ---{C.END}")
+            print(f"\n{C.CYAN}--- {T('texto para a IA corrigir')} ---{C.END}")
             print(prompt)
         else:
             save_text(ai_prompt, prompt)
 
     if not result.ran and not result.failed:
-        print(f"\n{C.YELLOW}Nenhum scanner rodou.{C.END} Instale pelo menos um "
-              f"(ex: pip install bandit) ou verifique a opção --only.")
+        print(f"\n{C.YELLOW}{T('Nenhum scanner rodou.')}{C.END} "
+              + T("Instale pelo menos um (ex: pip install bandit) ou verifique a opção --only."))
         return 3
 
     return 0 if result.passed else 1
