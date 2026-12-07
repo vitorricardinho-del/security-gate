@@ -409,6 +409,49 @@ outro arquivo, e o gate procura em todos (até no modo `--changed`).
 
 Arquivos de teste (`tests/`, `test_*.py`) não entram nessas regras.
 
+### Novidades da v5.10: fluxo de dado (taint) no semgrep
+
+As regras próprias leem linha por linha. Agora o gate também passa ao
+semgrep **17 regras de fluxo de dado**: elas seguem o que vem da requisição
+(`request.args`, `request.form`, `req.query`, `req.body`, parâmetro da rota...)
+por variáveis e concatenações até um ponto perigoso. Assim pega casos como:
+
+```python
+nome = request.args.get("nome")
+sql = "SELECT * FROM users WHERE nome = '" + nome + "'"   # linha 2
+cur.execute(sql)                                          # <- apontado aqui
+```
+
+e não aponta o que foi limpo no caminho (`int(...)`, `secure_filename(...)`,
+`path.basename(...)`, `url_for(...)`, `String(...)`...) nem consultas com
+parâmetro.
+
+| Regra | Gravidade | Para onde o dado vai |
+|---|---|---|
+| `sg-taint-py-sqli` / `sg-taint-js-sqli` | HIGH | consulta SQL montada como texto (`execute`, `raw`, `text`, `db.query`, `$queryRawUnsafe`...) |
+| `sg-taint-py-cmdi` / `sg-taint-js-cmdi` | HIGH | shell (`os.system`, `shell=True`, `child_process.exec`) |
+| `sg-taint-py-ssti` | HIGH | `render_template_string` / `jinja2.Template` |
+| `sg-taint-py-path` / `sg-taint-js-path` | HIGH | caminho de arquivo (`open`, `send_file`, `fs.readFile`, `res.sendFile`) |
+| `sg-taint-py-eval` / `sg-taint-js-eval` | HIGH | `eval`, `exec`, `new Function`, `vm.run*` |
+| `sg-taint-py-deserial` | HIGH | `pickle.loads`, `yaml.load` sem `SafeLoader` |
+| `sg-taint-py-ssrf` / `sg-taint-js-ssrf` | MEDIUM | URL que o servidor acessa (`requests`, `httpx`, `fetch`, `axios`) |
+| `sg-taint-py-redirect` / `sg-taint-js-redirect` | MEDIUM | `redirect(...)` / `res.redirect(...)` |
+| `sg-taint-js-xss` | MEDIUM | `res.send(...)` com HTML montado com o dado |
+| `sg-taint-js-nosqli` | MEDIUM | filtro do Mongo/Mongoose (`User.findOne({ senha: req.body.senha })`) |
+| `sg-taint-js-postgrest` | MEDIUM | texto do `.or()` / `.filter()` do Supabase |
+
+```bash
+security-gate . --list-rules                         # mostra todas
+security-gate . --no-taint                           # roda o semgrep sem elas
+security-gate --export-semgrep-rules regras.yaml     # para usar no semgrep direto
+```
+
+No `security_gate.toml`: `semgrep_taint = false` desliga. Só funcionam com o
+semgrep instalado. O fluxo é seguido dentro de cada função (a versão grátis
+do semgrep não segue de uma função para outra). Cada regra tem exemplos
+de "deve apontar" e "não pode apontar" em `tests/fixtures/taint/`, que o
+GitHub Actions confere com o semgrep de verdade a cada push.
+
 ### Novidades da v5.9: Docker e GitHub Actions
 
 **Nove regras novas para a infraestrutura do projeto.** Lê `Dockerfile`

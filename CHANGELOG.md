@@ -3,6 +3,29 @@
 Formato baseado em [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/).
 Versões seguem [SemVer](https://semver.org/lang/pt-BR/): `MAIOR.MENOR.CORREÇÃO`.
 
+## [5.10.0] — 2026-12-07
+
+### Adicionado
+- Regras de fluxo de dado (taint) passadas ao semgrep junto com o
+  `--config auto`. Seguem o dado da requisição (Flask, Django/DRF,
+  Express, Koa, Next) até o ponto perigoso, passando por variáveis:
+  - Python: `sg-taint-py-sqli`, `-cmdi`, `-ssti`, `-path`, `-ssrf`,
+    `-redirect`, `-eval`, `-deserial`;
+  - JavaScript/TypeScript: `sg-taint-js-sqli`, `-cmdi`, `-path`, `-ssrf`,
+    `-redirect`, `-eval`, `-xss`, `-nosqli`, `-postgrest` (filtro `.or()`
+    do Supabase).
+- Limpezas reconhecidas: `int()`, `secure_filename`, `os.path.basename`,
+  `url_for`, `shlex.quote`, `path.basename`, `String()`, `escapeHtml`...
+- Dica de correção em português nos achados dessas regras e id curto no
+  relatório (`sg-taint-py-sqli`, sem o caminho do arquivo temporário).
+- `--no-taint` e `semgrep_taint = false` (toml) para desligar.
+- `--export-semgrep-rules ARQUIVO` salva as regras para usar no semgrep direto.
+- `--list-rules` mostra também as regras de fluxo de dado.
+- Categorias de agrupamento `ssrf` e `nosql-injection`.
+- Exemplos anotados em `tests/fixtures/taint/` e teste que roda o semgrep
+  de verdade neles (job Linux do GitHub Actions instala o semgrep).
+- Auto-teste passo 27.
+
 ## [5.9.0] — 2026-12-06
 
 ### Adicionado

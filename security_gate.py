@@ -15,7 +15,7 @@ loop de correção com IA). Se PASSAR, sai com 0.
 Scanners:
     - custom       -> REGRAS PRÓPRIAS p/ Flask/Supabase (embutido, não instala nada)
     - bandit       -> falhas no código Python
-    - semgrep      -> regras de segurança multi-linguagem
+    - semgrep      -> regras de segurança multi-linguagem + fluxo de dado (taint)
     - pip-audit    -> dependências Python com vulnerabilidade conhecida
     - osv-scanner  -> dependências Python E JavaScript (base OSV do Google)
     - gitleaks     -> segredos vazados (API keys, tokens, senhas)
@@ -75,7 +75,7 @@ from pathlib import Path
 from collections.abc import Callable
 from urllib.parse import quote
 
-__version__ = "5.9.0"
+__version__ = "5.10.0"
 
 # --------------------------------------------------------------------------- #
 # Saída em UTF-8 (evita erro de símbolos no terminal do Windows)
@@ -185,6 +185,7 @@ class ScanContext:
     changed: list[str] | None = None   # None = projeto todo; lista = só esses arquivos
     timeout: int = DEFAULT_TIMEOUT
     gitignored: set[str] | None = None  # caminhos que o .gitignore ignora (None = não filtra)
+    semgrep_taint: bool = True          # semgrep roda também as regras de fluxo de dado
 
     def changed_abs(self, exts: set[str] | None = None) -> list[str]:
         """Arquivos alterados (caminho completo), filtrando por extensão."""
@@ -1818,6 +1819,205 @@ def run_gitleaks(ctx: ScanContext) -> list[Finding]:
     return findings
 
 
+# --------------------------------------------------------------------------- #
+# Regras de fluxo de dado (taint) para o semgrep
+# --------------------------------------------------------------------------- #
+# Seguem o dado que vem da requisição (request.args, req.body...) até um ponto
+# perigoso (SQL, shell, arquivo, URL...), mesmo passando por variáveis no meio.
+# Ficam em Python (dicionários) e viram um arquivo .yaml na hora de rodar:
+# JSON também é YAML válido, então não precisa de biblioteca nenhuma.
+
+def _mv_regex(var: str, regex: str) -> dict:
+    return {"metavariable-regex": {"metavariable": var, "regex": regex}}
+
+
+def _sink(*padroes: str, foco: str = "", nao: tuple[str, ...] = (), extra: tuple = ()) -> dict:
+    """Sink: um ou mais padrões; 'foco' = só aquele argumento conta."""
+    corpo: list[dict] = [{"pattern-either": [{"pattern": p} for p in padroes]}]
+    corpo += [{"pattern-not": p} for p in nao]
+    corpo += list(extra)
+    if foco:
+        corpo.append({"focus-metavariable": foco})
+    return {"patterns": corpo}
+
+
+_PY_FONTES = [
+    # Flask (request.args/form/json...), Django e DRF (request.GET/POST/data...)
+    {"patterns": [
+        {"pattern-either": [{"pattern": "request.$A"}, {"pattern": "request.$A(...)"}]},
+        _mv_regex("$A", r"^(args|form|values|json|data|files|cookies|headers|view_args|"
+                        r"get_json|get_data|stream|GET|POST|COOKIES|FILES|META|body|"
+                        r"query_params)$"),
+    ]},
+    # parâmetro da rota do Flask: @app.route("/u/<nome>") def ver(nome)
+    {"patterns": [
+        {"pattern-inside": "@$APP.route(...)\ndef $F(..., $P, ...):\n  ...\n"},
+        {"pattern": "$P"},
+    ]},
+]
+
+_JS_FONTES = [
+    # Express / Koa / Next: req.query, req.body, req.params, request.nextUrl...
+    {"patterns": [
+        {"pattern": "$REQ.$A"},
+        _mv_regex("$REQ", r"^(req|request|ctx|ctx\.request)$"),
+        _mv_regex("$A", r"^(query|body|params|headers|cookies|nextUrl)$"),
+    ]},
+    # Next (route handler): await request.json() / request.formData()
+    {"patterns": [
+        {"pattern": "$REQ.$M(...)"},
+        _mv_regex("$REQ", r"^(req|request)$"),
+        _mv_regex("$M", r"^(json|formData|text)$"),
+    ]},
+]
+
+
+def _regra(rid: str, lang: str, sev: str, msg: str, fix: str, sinks: list[dict],
+           sanitizers: tuple[str, ...] = (), cwe: str = "") -> dict:
+    regra = {
+        "id": rid,
+        "mode": "taint",
+        "languages": ["python"] if lang == "py" else ["javascript", "typescript"],
+        "severity": sev,
+        "message": msg,
+        "metadata": {"fix": fix, "cwe": cwe, "source": "security-gate"},
+        "pattern-sources": _PY_FONTES if lang == "py" else _JS_FONTES,
+        "pattern-sinks": sinks,
+    }
+    if sanitizers:
+        regra["pattern-sanitizers"] = [{"pattern": s} for s in sanitizers]
+    return regra
+
+
+TAINT_RULES: list[dict] = [
+    # ------------------------------ Python -------------------------------- #
+    _regra("sg-taint-py-sqli", "py", "ERROR",
+           "SQL injection: dado da requisição chega na consulta SQL montada como texto.",
+           "Use parâmetros: cursor.execute(\"... WHERE id = %s\", (valor,)) ou o ORM.",
+           [_sink("$C.execute($Q, ...)", "$C.executemany($Q, ...)", "$C.executescript($Q, ...)",
+                  "$C.raw($Q, ...)", "sqlalchemy.text($Q, ...)", "text($Q, ...)", foco="$Q")],
+           ("int(...)", "float(...)", "uuid.UUID(...)"), "CWE-89"),
+    _regra("sg-taint-py-cmdi", "py", "ERROR",
+           "Injeção de comando (command injection): dado da requisição chega no shell.",
+           "Passe uma lista sem shell: subprocess.run([\"prog\", valor]); nunca shell=True com dado do usuário.",
+           [_sink("os.system($X)", "os.popen($X, ...)", "subprocess.$F($X, ..., shell=True, ...)",
+                  "commands.getoutput($X)", foco="$X")],
+           ("shlex.quote(...)",), "CWE-78"),
+    _regra("sg-taint-py-ssti", "py", "ERROR",
+           "Template injection (SSTI): dado da requisição vira o próprio template.",
+           "Use render_template(\"arquivo.html\", valor=valor): o dado vai como variável, não como template.",
+           [_sink("flask.render_template_string($X, ...)", "render_template_string($X, ...)",
+                  "jinja2.Template($X, ...)", "Template($X, ...)",
+                  "$ENV.from_string($X, ...)", foco="$X")],
+           cwe="CWE-1336"),
+    _regra("sg-taint-py-path", "py", "ERROR",
+           "Path traversal: dado da requisição decide o caminho do arquivo aberto (../../etc/passwd).",
+           "Use send_from_directory(PASTA, nome) ou secure_filename(nome) antes de montar o caminho.",
+           [_sink("open($P, ...)", "io.open($P, ...)", "flask.send_file($P, ...)", "send_file($P, ...)",
+                  "os.remove($P)", "os.unlink($P)", "shutil.rmtree($P, ...)", foco="$P")],
+           ("werkzeug.utils.secure_filename(...)", "secure_filename(...)", "os.path.basename(...)"),
+           "CWE-22"),
+    _regra("sg-taint-py-ssrf", "py", "WARNING",
+           "SSRF: dado da requisição decide a URL que o servidor acessa.",
+           "Não aceite a URL inteira do usuário: use uma lista de domínios permitidos e bloqueie IPs internos.",
+           [_sink("requests.$M($U, ...)", "httpx.$M($U, ...)", foco="$U",
+                  extra=(_mv_regex("$M", r"^(get|post|put|patch|delete|head|options)$"),)),
+            _sink("urllib.request.urlopen($U, ...)", "urlopen($U, ...)", foco="$U")],
+           cwe="CWE-918"),
+    _regra("sg-taint-py-redirect", "py", "WARNING",
+           "Open redirect: dado da requisição decide para onde o usuário é redirecionado.",
+           "Redirecione só para rotas internas (url_for) ou confira o destino numa lista permitida.",
+           [_sink("flask.redirect($U, ...)", "redirect($U, ...)", "HttpResponseRedirect($U, ...)",
+                  foco="$U")],
+           ("url_for(...)", "flask.url_for(...)"), "CWE-601"),
+    _regra("sg-taint-py-eval", "py", "ERROR",
+           "Execução de código (eval/exec): dado da requisição é executado como Python.",
+           "Nunca rode eval/exec com dado do usuário; para números use int()/float(), para dados ast.literal_eval.",
+           [_sink("eval($X, ...)", "exec($X, ...)", foco="$X")],
+           ("int(...)", "float(...)", "ast.literal_eval(...)"), "CWE-95"),
+    _regra("sg-taint-py-deserial", "py", "ERROR",
+           "Desserialização insegura: dado da requisição chega em pickle/yaml.load.",
+           "Use json.loads, ou yaml.safe_load; pickle só com dado que você mesmo gerou.",
+           [_sink("pickle.loads($X, ...)", "pickle.load($X, ...)", "dill.loads($X, ...)",
+                  "yaml.load($X, ...)", "yaml.unsafe_load($X, ...)",
+                  nao=("yaml.load($X, Loader=yaml.SafeLoader, ...)", "yaml.load($X, Loader=SafeLoader, ...)"),
+                  foco="$X")],
+           cwe="CWE-502"),
+    # ---------------------------- JavaScript ------------------------------ #
+    _regra("sg-taint-js-sqli", "js", "ERROR",
+           "SQL injection: dado da requisição chega na consulta SQL montada como texto.",
+           "Use parâmetros: db.query(\"... WHERE id = $1\", [valor]) ou o query builder do ORM.",
+           [_sink("$DB.query($Q, ...)", "$DB.raw($Q, ...)", "$DB.execute($Q, ...)",
+                  "$DB.whereRaw($Q, ...)", "$DB.$queryRawUnsafe($Q, ...)",
+                  "$DB.$executeRawUnsafe($Q, ...)", "$DB.unsafe($Q, ...)", foco="$Q")],
+           ("parseInt(...)", "Number(...)", "parseFloat(...)"), "CWE-89"),
+    _regra("sg-taint-js-cmdi", "js", "ERROR",
+           "Injeção de comando (command injection): dado da requisição chega no shell.",
+           "Use execFile/spawn com lista de argumentos (sem shell); nunca exec() com dado do usuário.",
+           [_sink("$CP.exec($X, ...)", "$CP.execSync($X, ...)", foco="$X",
+                  extra=(_mv_regex("$CP", r"(?i)child_?process|^cp$"),)),
+            _sink("exec($X, ...)", "execSync($X, ...)", foco="$X")],
+           cwe="CWE-78"),
+    _regra("sg-taint-js-path", "js", "ERROR",
+           "Path traversal: dado da requisição decide o caminho do arquivo (../../etc/passwd).",
+           "Use path.basename(nome) e confira que o caminho final fica dentro da pasta permitida.",
+           [_sink("$FS.$F($P, ...)", foco="$P",
+                  extra=(_mv_regex("$FS", r"^(fs|fsp|fs\.promises|promises|fse)$"),
+                         _mv_regex("$F", r"^(readFile|readFileSync|createReadStream|writeFile|"
+                                         r"writeFileSync|appendFile|unlink|unlinkSync|rm|rmSync)$"))),
+            _sink("$RES.sendFile($P, ...)", "$RES.download($P, ...)", foco="$P",
+                  nao=("$RES.sendFile($P, {..., root: $R, ...}, ...)",))],
+           ("path.basename(...)",), "CWE-22"),
+    _regra("sg-taint-js-ssrf", "js", "WARNING",
+           "SSRF: dado da requisição decide a URL que o servidor acessa.",
+           "Não aceite a URL inteira do usuário: use uma lista de domínios permitidos e bloqueie IPs internos.",
+           [_sink("fetch($U, ...)", "axios($U, ...)", "got($U, ...)", "axios.$M($U, ...)",
+                  "got.$M($U, ...)", "http.get($U, ...)", "https.get($U, ...)", foco="$U")],
+           cwe="CWE-918"),
+    _regra("sg-taint-js-redirect", "js", "WARNING",
+           "Open redirect: dado da requisição decide para onde o usuário é redirecionado.",
+           "Redirecione só para caminhos internos (começando com /, sem //) ou para uma lista permitida.",
+           [_sink("$RES.redirect($U)", "$RES.redirect($C, $U)", "redirect($U)",
+                  "NextResponse.redirect($U, ...)", foco="$U")],
+           cwe="CWE-601"),
+    _regra("sg-taint-js-eval", "js", "ERROR",
+           "Execução de código (eval): dado da requisição é executado como JavaScript.",
+           "Nunca use eval/new Function/vm com dado do usuário; para dados use JSON.parse.",
+           [_sink("eval($X)", "new Function(..., $X)", "Function(..., $X)", "setTimeout($X, ...)",
+                  "setInterval($X, ...)", "vm.runInNewContext($X, ...)", "vm.runInThisContext($X, ...)",
+                  "vm.runInContext($X, ...)", foco="$X")],
+           ("parseInt(...)", "Number(...)", "JSON.parse(...)"), "CWE-95"),
+    _regra("sg-taint-js-xss", "js", "WARNING",
+           "XSS refletido: dado da requisição volta na resposta HTML sem escapar.",
+           "Responda com res.json(...) ou escape o texto (escape-html) antes de res.send.",
+           [_sink("$RES.send($X)", "$RES.write($X, ...)", "$RES.end($X, ...)", foco="$X",
+                  extra=(_mv_regex("$RES", r"^(res|response|reply)$"),))],
+           ("escape(...)", "escapeHtml(...)", "he.encode(...)", "DOMPurify.sanitize(...)",
+            "encodeURIComponent(...)", "parseInt(...)", "Number(...)"), "CWE-79"),
+    _regra("sg-taint-js-nosqli", "js", "WARNING",
+           "NoSQL injection: dado da requisição vai direto no filtro do Mongo ({\"$ne\": null} passa o login).",
+           "Converta para texto antes (String(valor)) ou use express-mongo-sanitize.",
+           [_sink("$M.$F($Q, ...)", foco="$Q",
+                  extra=(_mv_regex("$M", r"^([A-Z]\w*|\w*[cC]ollection\w*|db\.\w+)$"),
+                         _mv_regex("$F", r"^(find|findOne|findOneAndUpdate|findOneAndDelete|"
+                                         r"updateOne|updateMany|deleteOne|deleteMany|"
+                                         r"countDocuments|where)$")))],
+           ("String(...)", "mongoSanitize(...)", "sanitize(...)"), "CWE-943"),
+    _regra("sg-taint-js-postgrest", "js", "WARNING",
+           "Injeção no filtro do Supabase: dado da requisição montado no texto do .or()/.filter().",
+           "Use os filtros separados (.eq(\"coluna\", valor)) em vez de montar o texto do .or().",
+           [_sink("$Q.or($F, ...)", "$Q.filter($C, $OP, $F)", foco="$F")],
+           cwe="CWE-943"),
+]
+
+TAINT_RULE_IDS = {r["id"] for r in TAINT_RULES}
+
+
+def semgrep_taint_yaml() -> str:
+    """Arquivo de regras pronto para o semgrep (JSON é YAML válido)."""
+    return json.dumps({"rules": TAINT_RULES}, ensure_ascii=False, indent=1)
+
+
 def run_semgrep(ctx: ScanContext) -> list[Finding]:
     if ctx.changed is not None:
         alvos = ctx.changed_abs()
@@ -1826,22 +2026,45 @@ def run_semgrep(ctx: ScanContext) -> list[Finding]:
     else:
         alvos = [ctx.root]
     cmd = ["semgrep", "scan", "--config", "auto", "--json", "-q"]
+    regras_taint = ""
+    if ctx.semgrep_taint:
+        with tempfile.NamedTemporaryFile("w", suffix=".yaml", prefix="sg_taint_", delete=False,
+                                         encoding="utf-8") as fh:
+            fh.write(semgrep_taint_yaml())
+            regras_taint = fh.name
+        cmd += ["--config", regras_taint]
     for d in ctx.excludes:
         cmd += ["--exclude", d]
     cmd += alvos
-    cp = _run(cmd, ctx.timeout)
+    try:
+        cp = _run(cmd, ctx.timeout)
+    finally:
+        if regras_taint:
+            with contextlib.suppress(OSError):
+                os.unlink(regras_taint)
+    return parse_semgrep_json(_json_do_scanner(cp))
+
+
+def _semgrep_rule_id(check_id: str) -> str:
+    """O semgrep põe o caminho do arquivo de regras no id: 'tmp.sg_taint_x.sg-taint-py-sqli'."""
+    curto = check_id.rsplit(".", 1)[-1]
+    return curto if curto in TAINT_RULE_IDS else check_id
+
+
+def parse_semgrep_json(data: dict) -> list[Finding]:
     findings: list[Finding] = []
-    data = _json_do_scanner(cp)
     mapa = {"ERROR": "HIGH", "WARNING": "MEDIUM", "INFO": "LOW"}
     for r in data.get("results", []):
         extra = r.get("extra", {})
+        meta = extra.get("metadata") or {}
         findings.append(Finding(
             tool="semgrep",
             severity=mapa.get(str(extra.get("severity", "INFO")).upper(), "LOW"),
             message=extra.get("message", "problema de segurança").strip(),
             file=r.get("path", ""),
             line=r.get("start", {}).get("line", 0),
-            rule=r.get("check_id", ""),
+            rule=_semgrep_rule_id(r.get("check_id", "")),
+            fix=str(meta.get("fix", "")) if meta.get("source") == "security-gate" else "",
         ))
     return findings
 
@@ -2040,6 +2263,8 @@ ISSUE_CATEGORIES = [
     ("gha-injection", re.compile(r"(?i)run-shell-injection|github-script-injection"
                                  r"|\bSG048\b")),
     ("unpinned-action", re.compile(r"(?i)third-party-action-not-pinned|\bSG049\b")),
+    ("ssrf", re.compile(r"(?i)\bssrf\b|server.side.request.forgery")),
+    ("nosql-injection", re.compile(r"(?i)nosql")),
     ("bind-all", re.compile(r"(?i)binding to all interfaces|0\.0\.0\.0|bad.host|\bB104\b")),
     ("path-traversal", re.compile(r"(?i)path.?traversal|secure_filename|\bSG02[12]\b")),
     ("hardcoded-secret", re.compile(r"(?i)secret|password|api.?key|private.?key|\bjwt\b|token"
@@ -3099,6 +3324,10 @@ gitignore = true
 # Tempo máximo de cada scanner, em segundos
 timeout = 300
 
+# O semgrep roda também as regras de fluxo de dado do gate
+# (dado da requisição chegando em SQL, shell, arquivo, URL...)
+semgrep_taint = true
+
 # Quantos scanners rodam ao mesmo tempo (1 = um por vez). Padrão: todos juntos.
 # jobs = 4
 
@@ -3161,6 +3390,11 @@ def list_rules() -> int:
     for rid in sorted(RULE_INFO):
         sev, msg = RULE_INFO[rid]
         print(f"  {rid}  [{sev:<8}]  {msg}")
+    print(f"\n{C.BOLD}Regras de fluxo de dado (rodam dentro do semgrep):{C.END}\n")
+    sev_semgrep = {"ERROR": "HIGH", "WARNING": "MEDIUM", "INFO": "LOW"}
+    for r in TAINT_RULES:
+        print(f"  {r['id']:<22}  [{sev_semgrep[r['severity']]:<8}]  {r['message']}")
+    print("Desligar todas: --no-taint ou semgrep_taint = false no security_gate.toml")
     print("\nPara desligar uma: no security_gate.toml, [custom] disable = [\"SG006\"]")
     print("Para ignorar um caso só: comentário na linha  # gate: ignore SG001 (motivo)")
     return 0
@@ -3530,6 +3764,21 @@ def _self_test_body() -> int:
         assert achados == [("SG042", 1), ("SG043", 2), ("SG048", 4)], achados
         ok("26: infra: container como root, segredo no ENV, injeção no GitHub Actions")
 
+    # --- regras de fluxo de dado (semgrep): formato e leitura do resultado - #
+    regras = json.loads(semgrep_taint_yaml())["rules"]
+    assert len(regras) == len(TAINT_RULE_IDS) >= 15, "ids de regra repetidos"
+    for r in regras:
+        assert r["mode"] == "taint" and r["pattern-sources"] and r["pattern-sinks"], r["id"]
+        assert r["metadata"]["fix"] and r["severity"] in ("ERROR", "WARNING"), r["id"]
+    lido = parse_semgrep_json({"results": [{
+        "check_id": "tmp.sg_taint_ab12.sg-taint-py-sqli", "path": "app.py", "start": {"line": 7},
+        "extra": {"severity": "ERROR", "message": "SQL injection: x",
+                  "metadata": {"fix": "Use parâmetros", "source": "security-gate"}}}]})
+    assert [(f.rule, f.severity, f.line, f.fix) for f in lido] == [
+        ("sg-taint-py-sqli", "HIGH", 7, "Use parâmetros")], lido
+    assert issue_category(lido[0]) == "sql-injection"
+    ok("27: semgrep: regras de fluxo de dado bem formadas e id curto no relatório")
+
     print(f"\n{C.GREEN}Todos os testes passaram.{C.END}")
     return 0
 
@@ -3592,6 +3841,10 @@ def main() -> int:
                         help=f"não ler o {CONFIG_NAME}")
     parser.add_argument("--init-config", action="store_true",
                         help=f"cria um {CONFIG_NAME} de exemplo na pasta do projeto")
+    parser.add_argument("--no-taint", action="store_true",
+                        help="o semgrep não roda as regras de fluxo de dado do gate")
+    parser.add_argument("--export-semgrep-rules", metavar="ARQUIVO",
+                        help="salva as regras de fluxo de dado num .yaml (para usar no semgrep direto)")
     parser.add_argument("--list-rules", action="store_true",
                         help="lista as regras próprias (scanner custom)")
     parser.add_argument("--self-test", action="store_true",
@@ -3603,6 +3856,11 @@ def main() -> int:
         return self_test()
     if args.list_rules:
         return list_rules()
+    if args.export_semgrep_rules:
+        save_text(args.export_semgrep_rules, semgrep_taint_yaml() + "\n")
+        print(f"{len(TAINT_RULES)} regras salvas em {args.export_semgrep_rules}  "
+              f"(uso: semgrep scan --config {args.export_semgrep_rules} .)")
+        return 0
 
     alvo = Path(args.path)
     if not alvo.exists():
@@ -3668,7 +3926,8 @@ def main() -> int:
     if cfg_path:
         log(f"{C.GRAY}[gate] usando configuração: {cfg_path}{C.END}")
 
-    ctx = ScanContext(root=str(alvo), excludes=excludes, timeout=timeout)
+    taint = not args.no_taint and bool(_cfg_get(cfg, "semgrep_taint", True))
+    ctx = ScanContext(root=str(alvo), excludes=excludes, timeout=timeout, semgrep_taint=taint)
     if not args.no_gitignore and bool(_cfg_get(cfg, "gitignore", True)):
         ctx.gitignored = git_ignored_paths(str(alvo))
 
