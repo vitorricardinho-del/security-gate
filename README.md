@@ -51,7 +51,7 @@ sai com **0**.
   osv-scanner e gitleaks. Usa os que estiverem instalados e pula o resto.
 - **55 regras próprias** para Flask, Supabase, Node/Express, front-end
   (React, Vue, Svelte, Angular), Docker e GitHub Actions, cada uma com dica de
-  correção.
+  correção e classificada por **CWE** e **OWASP Top 10**.
 - **17 regras de fluxo de dado (taint)** no semgrep: seguem o dado da
   requisição até SQL, shell, arquivo, URL, template...
 - **RLS do Supabase** nas migrações `.sql` e **ao vivo**, testando o banco como
@@ -193,11 +193,24 @@ Detalhes que valem saber:
 ## Regras próprias
 
 Feitas para os erros mais comuns em apps web modernos. Cada achado vem com
-uma dica de como corrigir. Veja todas no terminal com:
+uma dica de como corrigir e com a classificação padrão da indústria:
+**CWE** (catálogo de fraquezas do MITRE) e categoria do **OWASP Top 10 2021**.
+Veja todas, com a classificação, no terminal:
 
 ```bash
 security-gate --list-rules
 ```
+
+```
+SG004  [HIGH    ]  CWE-89    A03:2021  SQL montado com f-string/concatenação (risco de SQL injection)
+```
+
+A classificação também vem do bandit e do semgrep (quando a regra deles
+informa), e é preenchida para segredo vazado (gitleaks: CWE-798, A07) e
+dependência vulnerável (CWE-1395, A06). Ela aparece no terminal, no Markdown,
+no HTML (com link para a página da CWE), no JSON (campos `cwe` e `owasp`), no
+texto para a IA e no SARIF, com as tags `external/cwe/cwe-089` que o GitHub
+usa na aba Security.
 
 ### Python e Flask
 

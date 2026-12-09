@@ -3,6 +3,22 @@
 Formato baseado em [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/).
 Versões seguem [SemVer](https://semver.org/lang/pt-BR/): `MAIOR.MENOR.CORREÇÃO`.
 
+## [Não lançado]
+
+### Adicionado
+- **CWE e OWASP Top 10 2021 em todos os achados.** As 55 regras próprias e as
+  17 regras de fluxo de dado têm CWE e categoria OWASP (ex: SG004 → CWE-89,
+  A03:2021 Injection). Do bandit (`issue_cwe`) e do semgrep (`metadata.cwe` e
+  `metadata.owasp`) a classificação vem da própria regra. Segredo vazado
+  (gitleaks) vira CWE-798 / A07 e dependência vulnerável CWE-1395 / A06.
+- A classificação aparece no terminal, no Markdown (coluna Regra), no HTML
+  (etiqueta com link para cwe.mitre.org, e entra na busca), no JSON (campos
+  `cwe` e `owasp` de cada achado), no texto para a IA e no `--list-rules`.
+- SARIF: cada regra ganha as tags `external/cwe/cwe-089` e
+  `external/owasp/owasp-a03` (o formato que o GitHub usa na aba Security) e
+  `helpUri` com a página da CWE.
+- Achados agrupados herdam a CWE de outro scanner quando o principal não tem.
+
 ## [5.15.0] — 2026-12-09
 
 Exceções com prazo de validade, política de segurança do projeto e README
