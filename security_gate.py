@@ -233,6 +233,8 @@ class Finding:
     aliases: list[str] = field(default_factory=list)  # ids da vuln: PYSEC, CVE, GHSA...
     fix_version: str = ""  # menor versão que corrige (dependências)
     indirect: bool = False  # dependência que vem de outro pacote
+    cwe: str = ""      # classificação CWE (ex: CWE-89)
+    owasp: str = ""    # categoria do OWASP Top 10 2021 (ex: A03:2021)
 
     def sev_rank(self) -> int:
         return SEVERITY_ORDER.get(self.severity.upper(), 0)
@@ -768,6 +770,81 @@ RULE_INFO.update({
     "SG051": ("HIGH", "Supabase ao vivo: visitante (chave anon) lê a tabela (CRITICAL se tem dado sensível)"),
     "SG052": ("MEDIUM", "Supabase ao vivo: visitante (chave anon) lista os arquivos do bucket"),
 })
+
+# Classificação padrão de cada regra própria: CWE (MITRE) e OWASP Top 10 2021.
+# Os nomes das categorias ficam em inglês, como no próprio OWASP.
+OWASP_2021 = {
+    "A01:2021": "Broken Access Control",
+    "A02:2021": "Cryptographic Failures",
+    "A03:2021": "Injection",
+    "A04:2021": "Insecure Design",
+    "A05:2021": "Security Misconfiguration",
+    "A06:2021": "Vulnerable and Outdated Components",
+    "A07:2021": "Identification and Authentication Failures",
+    "A08:2021": "Software and Data Integrity Failures",
+    "A09:2021": "Security Logging and Monitoring Failures",
+    "A10:2021": "Server-Side Request Forgery",
+}
+RULE_CWE: dict[str, tuple[str, str]] = {
+    "SG001": ("CWE-489", "A05:2021"),   # debug ativo
+    "SG002": ("CWE-798", "A07:2021"),   # credencial fixa no código
+    "SG003": ("CWE-798", "A07:2021"),
+    "SG004": ("CWE-89", "A03:2021"),    # SQL injection
+    "SG005": ("CWE-1336", "A03:2021"),  # template injection
+    "SG006": ("CWE-1336", "A03:2021"),
+    "SG007": ("CWE-942", "A05:2021"),   # CORS permissivo
+    "SG008": ("CWE-614", "A05:2021"),   # cookie sem Secure
+    "SG009": ("CWE-295", "A07:2021"),   # certificado não validado
+    "SG010": ("CWE-79", "A03:2021"),    # XSS
+    "SG011": ("CWE-798", "A07:2021"),
+    "SG012": ("CWE-200", "A01:2021"),   # exposição de informação sensível
+    "SG013": ("CWE-798", "A07:2021"),
+    "SG014": ("CWE-538", "A01:2021"),   # segredo em arquivo que pode ser publicado
+    "SG015": ("CWE-306", "A07:2021"),   # função crítica sem autenticação
+    "SG016": ("CWE-78", "A03:2021"),    # command injection
+    "SG017": ("CWE-95", "A03:2021"),    # eval injection
+    "SG018": ("CWE-502", "A08:2021"),   # desserialização insegura
+    "SG019": ("CWE-347", "A02:2021"),   # assinatura não verificada
+    "SG020": ("CWE-601", "A01:2021"),   # open redirect
+    "SG021": ("CWE-22", "A01:2021"),    # path traversal
+    "SG022": ("CWE-22", "A01:2021"),
+    "SG023": ("CWE-862", "A01:2021"),   # falta de autorização
+    "SG024": ("CWE-862", "A01:2021"),
+    "SG025": ("CWE-285", "A01:2021"),   # autorização incorreta
+    "SG026": ("CWE-426", "A08:2021"),   # search path não confiável
+    "SG027": ("CWE-732", "A01:2021"),   # permissão incorreta
+    "SG028": ("CWE-352", "A01:2021"),   # CSRF
+    "SG029": ("CWE-307", "A07:2021"),   # tentativas de login sem limite
+    "SG030": ("CWE-1021", "A04:2021"),  # clickjacking / cabeçalhos
+    "SG031": ("CWE-732", "A01:2021"),
+    "SG032": ("CWE-798", "A07:2021"),
+    "SG033": ("CWE-79", "A03:2021"),
+    "SG034": ("CWE-95", "A03:2021"),
+    "SG035": ("CWE-922", "A04:2021"),   # armazenamento inseguro
+    "SG036": ("CWE-346", "A08:2021"),   # origem não validada
+    "SG037": ("CWE-201", "A01:2021"),   # dado sensível enviado a qualquer origem
+    "SG038": ("CWE-353", "A08:2021"),   # sem verificação de integridade
+    "SG039": ("CWE-601", "A01:2021"),
+    "SG040": ("CWE-319", "A02:2021"),   # transmissão sem criptografia
+    "SG041": ("CWE-540", "A01:2021"),   # código-fonte exposto
+    "SG042": ("CWE-250", "A05:2021"),   # privilégio desnecessário
+    "SG043": ("CWE-798", "A07:2021"),
+    "SG044": ("CWE-494", "A08:2021"),   # código baixado sem verificar
+    "SG045": ("CWE-1357", "A06:2021"),  # componente sem versão confiável
+    "SG046": ("CWE-250", "A05:2021"),
+    "SG047": ("CWE-829", "A08:2021"),   # código de fora com privilégio
+    "SG048": ("CWE-78", "A03:2021"),
+    "SG049": ("CWE-829", "A08:2021"),
+    "SG050": ("CWE-250", "A05:2021"),
+    "SG051": ("CWE-862", "A01:2021"),
+    "SG052": ("CWE-862", "A01:2021"),
+    "SG053": ("CWE-943", "A03:2021"),   # NoSQL injection
+    "SG054": ("CWE-79", "A03:2021"),
+    "SG055": ("CWE-798", "A07:2021"),
+}
+# OWASP para quem só traz a CWE (regras de fluxo, bandit, semgrep)
+CWE_OWASP = {cwe: owasp for cwe, owasp in RULE_CWE.values()}
+CWE_OWASP.update({"CWE-918": "A10:2021", "CWE-1395": "A06:2021"})
 
 # Ouvinte de mensagens entre janelas (iframe/popup). 'self.addEventListener' é de Worker.
 MSG_LISTENER_RE = re.compile(r"(?<![\w.$])(window\.)?addEventListener\(\s*['\"]message['\"]"
@@ -1908,6 +1985,7 @@ def run_bandit(ctx: ScanContext) -> list[Finding]:
             file=r.get("filename", ""),
             line=r.get("line_number", 0),
             rule=r.get("test_id", ""),
+            cwe=_cwe_normalizada((r.get("issue_cwe") or {}).get("id", "")),
         ))
     return findings
 
@@ -2285,6 +2363,61 @@ TAINT_RULES: list[dict] = [
 ]
 
 TAINT_RULE_IDS = {r["id"] for r in TAINT_RULES}
+TAINT_CWE = {r["id"]: r["metadata"]["cwe"] for r in TAINT_RULES}
+
+
+def _cwe_normalizada(valor) -> str:
+    """'CWE-89: Improper...', ['CWE-89: ...'], 89 ou '89' -> 'CWE-89' ('' se não der)."""
+    if isinstance(valor, (list, tuple)):
+        valor = valor[0] if valor else ""
+    texto = str(valor).strip()
+    if texto.isdigit():
+        return f"CWE-{int(texto)}"
+    m = re.match(r"(?i)CWE-0*(\d+)", texto)
+    return f"CWE-{m.group(1)}" if m else ""
+
+
+def _owasp_normalizada(valor) -> str:
+    """'A03:2021 - Injection' (ou lista com várias edições) -> 'A03:2021'."""
+    itens = valor if isinstance(valor, (list, tuple)) else [valor]
+    for item in itens:
+        m = re.match(r"\s*(A\d{2}):2021\b", str(item))
+        if m:
+            return f"{m.group(1)}:2021"
+    return ""
+
+
+def classificar(f: Finding) -> None:
+    """Preenche CWE e OWASP Top 10 2021 do achado, quando dá para saber."""
+    if not f.cwe:
+        if f.tool == "custom" and f.rule in RULE_CWE:
+            f.cwe = RULE_CWE[f.rule][0]
+        elif f.rule in TAINT_CWE:
+            f.cwe = TAINT_CWE[f.rule]
+        elif f.tool == "gitleaks":
+            f.cwe = "CWE-798"
+        elif f.package:
+            f.cwe = "CWE-1395"  # dependência com vulnerabilidade conhecida
+    if not f.owasp:
+        if f.tool == "custom" and f.rule in RULE_CWE:
+            f.owasp = RULE_CWE[f.rule][1]
+        elif f.package:
+            f.owasp = "A06:2021"
+        else:
+            f.owasp = CWE_OWASP.get(f.cwe, "")
+
+
+def classificacao_texto(f: Finding) -> str:
+    """'CWE-89 · OWASP A03:2021 Injection' (partes que existirem)."""
+    partes = [f.cwe] if f.cwe else []
+    if f.owasp:
+        partes.append(f"OWASP {f.owasp} {OWASP_2021.get(f.owasp, '')}".rstrip())
+    return " · ".join(partes)
+
+
+def cwe_url(cwe: str) -> str:
+    m = re.fullmatch(r"CWE-(\d+)", cwe or "")
+    return f"https://cwe.mitre.org/data/definitions/{m.group(1)}.html" if m else ""
 
 
 def semgrep_taint_yaml() -> str:
@@ -2360,6 +2493,8 @@ def parse_semgrep_json(data: dict) -> list[Finding]:
             line=r.get("start", {}).get("line", 0),
             rule=_semgrep_rule_id(r.get("check_id", "")),
             fix=str(meta.get("fix", "")) if meta.get("source") == "security-gate" else "",
+            cwe=_cwe_normalizada(meta.get("cwe", "")),
+            owasp=_owasp_normalizada(meta.get("owasp", "")),
         ))
     return findings
 
@@ -2851,6 +2986,10 @@ def _merge(membros: list[Finding]) -> Finding:
         principal.fix_version = max(versoes, key=_ver_key)
     if not principal.line:
         principal.line = next((m.line for m in outros if m.line), 0)
+    if not principal.cwe:
+        principal.cwe = next((m.cwe for m in outros if m.cwe), "")
+    if not principal.owasp:
+        principal.owasp = next((m.owasp for m in outros if m.owasp), "")
     return principal
 
 
@@ -3080,6 +3219,7 @@ def run_gate(ctx: ScanContext, fail_on: list[str], only: list[str] | None,
     cwd = Path.cwd()
     for f in brutos:
         f.file = _normalize_file(f.file, root_abs, cwd)
+        classificar(f)
         # código de teste não vai pra produção: o custom já rebaixa os dele;
         # aqui vale o mesmo para bandit e semgrep (menos regra de segredo vazado)
         if (f.tool in ("bandit", "semgrep") and f.severity not in ("LOW", "INFO")
@@ -3220,8 +3360,9 @@ def print_report(result: GateResult, fail_on: list[str]) -> None:
             cor = C.RED if f.sev_rank() >= SEVERITY_ORDER["HIGH"] else C.YELLOW
             regra = f" [{f.rule}]" if f.rule else ""
             print(f"  {cor}[{f.severity:<8}]{C.END} ({f.tool}){regra} {f.message}")
-            if f.location():
-                print(f"             {C.GRAY}{f.location()}{C.END}")
+            onde = "  ·  ".join(x for x in (f.location(), classificacao_texto(f)) if x)
+            if onde:
+                print(f"             {C.GRAY}{onde}{C.END}")
             if f.also:
                 print(f"             {C.GRAY}" + T("também apontado por: {lista}",
                                                    lista=also_text(f)) + C.END)
@@ -3375,7 +3516,11 @@ def to_markdown(result: GateResult) -> str:
             fix = (f.fix or "-").replace("|", "\\|")
             if f.also:
                 msg += (" _(" + T("também: {lista}", lista=also_text(f)) + ")_").replace("|", "\\|")
-            linhas.append(f"| {f.severity} | {f.tool} | {f.rule or '-'} | "
+            regra = f.rule or "-"
+            classe = " · ".join(x for x in (f.cwe, f.owasp) if x)
+            if classe:
+                regra += f"<br>{classe}"
+            linhas.append(f"| {f.severity} | {f.tool} | {regra} | "
                           f"`{f.location() or '-'}` | {msg} | {fix} |")
         deps = dependency_summary(result.findings)
         if deps:
@@ -3427,6 +3572,8 @@ def to_ai_prompt(result: GateResult, rerun_cmd: str = "") -> str:
     ]
     for i, f in enumerate(bloqueiam, 1):
         regra = f" [{f.rule}]" if f.rule else ""
+        if f.cwe:
+            regra += f" [{f.cwe}]"
         local = T(" em {local}", local=f.location()) if f.location() else ""
         linhas.append(f"{i}. [{f.severity}] ({f.tool}){regra}{local}: {f.message}")
         if f.also:
@@ -3505,6 +3652,14 @@ def to_sarif(result: GateResult) -> dict:
                         "security-severity": SARIF_SECURITY_SEVERITY.get(f.severity, "5.5"),
                     },
                 }
+                # tags no formato que o GitHub e o CodeQL usam (external/cwe/cwe-089)
+                if f.cwe:
+                    num = f.cwe.split("-", 1)[1]
+                    regras[rid]["properties"]["tags"].append(f"external/cwe/cwe-{int(num):03d}")
+                    regras[rid]["helpUri"] = cwe_url(f.cwe)
+                if f.owasp:
+                    regras[rid]["properties"]["tags"].append(
+                        f"external/owasp/owasp-{f.owasp.split(':')[0].lower()}")
             else:
                 # a regra fica com a gravidade MAIS alta entre os achados dela
                 atual = float(regras[rid]["properties"]["security-severity"])
@@ -3761,11 +3916,18 @@ def to_html(result: GateResult) -> str:
 
     itens = []
     for f in result.findings:
-        busca = " ".join([f.message, f.file, f.rule, f.tool, f.fix,
+        busca = " ".join([f.message, f.file, f.rule, f.tool, f.fix, f.cwe, f.owasp,
+                          OWASP_2021.get(f.owasp, ""),
                           *(f"{o.tool} {o.rule}" for o in f.also)]).lower()
         bloq = (f'<span class="tag">{e(T("bloqueia"))}</span>'
                 if f.severity.upper() in gatilho else "")
         regra = f'<span class="tag">{e(f.rule)}</span>' if f.rule else ""
+        if f.cwe:
+            regra += (f'<a class="tag" href="{e(cwe_url(f.cwe))}" target="_blank" '
+                      f'rel="noopener noreferrer">{e(f.cwe)}</a>')
+        if f.owasp:
+            regra += (f'<span class="tag" title="{e("OWASP Top 10 " + OWASP_2021.get(f.owasp, ""))}">'
+                      f'OWASP {e(f.owasp)}</span>')
         loc = f'<div class="loc">{e(f.location())}</div>' if f.location() else ""
         fix = f'<div class="fix">↳ {e(f.fix)}</div>' if f.fix else ""
         if f.also:
@@ -4270,11 +4432,15 @@ def list_rules() -> int:
     print(f"{C.BOLD}{T('Regras próprias (scanner custom):')}{C.END}\n")
     for rid in sorted(RULE_INFO):
         sev, msg = RULE_INFO[rid]
-        print(f"  {rid}  [{sev:<8}]  {T(msg)}")
+        cwe, owasp = RULE_CWE.get(rid, ("", ""))
+        print(f"  {rid}  [{sev:<8}]  {cwe:<9} {owasp:<9} {T(msg)}")
     print(f"\n{C.BOLD}{T('Regras de fluxo de dado (rodam dentro do semgrep):')}{C.END}\n")
     sev_semgrep = {"ERROR": "HIGH", "WARNING": "MEDIUM", "INFO": "LOW"}
     for r in TAINT_RULES:
-        print(f"  {r['id']:<22}  [{sev_semgrep[r['severity']]:<8}]  {T(r['message'])}")
+        cwe = r["metadata"]["cwe"]
+        print(f"  {r['id']:<22}  [{sev_semgrep[r['severity']]:<8}]  {cwe:<9} "
+              f"{CWE_OWASP.get(cwe, ''):<9} {T(r['message'])}")
+    print("\n" + T("CWE: cwe.mitre.org · OWASP: Top 10 2021 (owasp.org/Top10)"))
     print(T("Desligar todas: --no-taint ou semgrep_taint = false no security_gate.toml"))
     print("\n" + T("Para desligar uma: no security_gate.toml, [custom] disable = [\"SG006\"]"))
     print(T("Para ignorar um caso só: comentário na linha  # gate: ignore SG001 (motivo)"))
@@ -4941,6 +5107,8 @@ _EN: dict[str, str] = {
         "your Python can't read .toml (needs 3.11+ or 'pip install tomli'). Ignoring {arquivo}.",
     "erro lendo {arquivo}: {erro}. Ignorando.": "error reading {arquivo}: {erro}. Ignoring it.",
     "Regras próprias (scanner custom):": "Built-in rules (custom scanner):",
+    "CWE: cwe.mitre.org · OWASP: Top 10 2021 (owasp.org/Top10)":
+        "CWE: cwe.mitre.org · OWASP: Top 10 2021 (owasp.org/Top10)",
     "Regras de fluxo de dado (rodam dentro do semgrep):": "Data-flow rules (run inside semgrep):",
     "Desligar todas: --no-taint ou semgrep_taint = false no security_gate.toml":
         "Turn them all off: --no-taint or semgrep_taint = false in security_gate.toml",
