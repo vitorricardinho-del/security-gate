@@ -3,6 +3,15 @@
 Formato baseado em [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/).
 Versões seguem [SemVer](https://semver.org/lang/pt-BR/): `MAIOR.MENOR.CORREÇÃO`.
 
+## [Não lançado]
+
+### Projeto
+- `SECURITY.md`: como reportar vulnerabilidades no próprio gate (em
+  particular, pelo GitHub Security Advisories), versões com suporte, prazos,
+  o que conta e o que não conta como vulnerabilidade e como o gate se protege.
+- README reorganizado por assunto, com sumário, tabela completa das regras
+  (SG001 a SG055) e referência de todas as opções da linha de comando.
+
 ## [5.14.0] — 2026-12-09
 
 Menos ruído em MEDIUM/LOW nos apps limpos do benchmark (pallets/flask,
