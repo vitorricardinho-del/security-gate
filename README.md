@@ -43,6 +43,7 @@ sai com **0**.
 - [Referência da linha de comando](#referência-da-linha-de-comando)
 - [Qualidade medida](#qualidade-medida)
 - [Desenvolvimento](#desenvolvimento)
+- [Segurança](#segurança)
 
 ## Destaques
 
@@ -694,6 +695,7 @@ pyproject.toml          instalação com pip, testes e lint
 tests/                  suíte de testes (pytest)
 docs/benchmark.md       benchmark em apps reais
 CHANGELOG.md            histórico de versões
+SECURITY.md             como reportar vulnerabilidades no gate
 .pre-commit-hooks.yaml  integração com pre-commit
 exemplo_relatorio.html  exemplo do relatório HTML
 ```
@@ -703,6 +705,13 @@ exemplo_relatorio.html  exemplo do relatório HTML
 > quebraria isso.
 
 O que mudou em cada versão está no [CHANGELOG.md](CHANGELOG.md).
+
+## Segurança
+
+Achou uma vulnerabilidade **no próprio Security Gate**? Não abra issue
+pública: reporte em particular, como explicado no [SECURITY.md](SECURITY.md).
+Falso negativo (o gate não pegou algo) ou alarme falso: abra uma
+[issue](https://github.com/vitorricardinho-del/security-gate/issues) normal.
 
 ## Licença
 
