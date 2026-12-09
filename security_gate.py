@@ -75,7 +75,7 @@ from pathlib import Path
 from collections.abc import Callable
 from urllib.parse import quote
 
-__version__ = "5.14.0"
+__version__ = "5.15.0"
 
 # --------------------------------------------------------------------------- #
 # Saída em UTF-8 (evita erro de símbolos no terminal do Windows)

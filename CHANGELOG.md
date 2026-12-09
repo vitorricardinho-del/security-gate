@@ -3,7 +3,10 @@
 Formato baseado em [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/).
 Versões seguem [SemVer](https://semver.org/lang/pt-BR/): `MAIOR.MENOR.CORREÇÃO`.
 
-## [Não lançado]
+## [5.15.0] — 2026-12-09
+
+Exceções com prazo de validade, política de segurança do projeto e README
+reorganizado. Sem `until` nas exceções, o resultado do gate não muda.
 
 ### Adicionado
 - **Exceções com prazo de validade e responsável**:
