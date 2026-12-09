@@ -3,7 +3,10 @@
 Formato baseado em [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/).
 Versões seguem [SemVer](https://semver.org/lang/pt-BR/): `MAIOR.MENOR.CORREÇÃO`.
 
-## [Não lançado]
+## [5.16.0] — 2026-12-09
+
+Todo achado agora traz CWE e categoria do OWASP Top 10 2021. O resultado
+(PASSOU/REPROVOU) e o baseline não mudam: é informação a mais.
 
 ### Adicionado
 - **CWE e OWASP Top 10 2021 em todos os achados.** As 55 regras próprias e as
