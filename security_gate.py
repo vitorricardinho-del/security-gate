@@ -70,7 +70,7 @@ import tokenize
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import asdict, dataclass, field
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 from collections.abc import Callable
 from urllib.parse import quote
@@ -422,7 +422,8 @@ class LineCache:
             try:
                 p = self.root / rel
                 if p.is_file() and p.stat().st_size <= 5_000_000:
-                    self._cache[rel] = p.read_text(encoding="utf-8", errors="ignore").splitlines()
+                    # utf-8-sig: tira o BOM que o Windows põe no início (Bloco de Notas, PowerShell)
+                    self._cache[rel] = p.read_text(encoding="utf-8-sig", errors="ignore").splitlines()
                 else:
                     self._cache[rel] = []
             except OSError:
@@ -2597,33 +2598,102 @@ INLINE_RE = re.compile(r"gate:\s*ignore\b(.*)", re.IGNORECASE)
 COMMENT_STARTS = ("#", "//", "<!--", "/*", "*", "{#", "--")
 
 
+# Validade das exceções:  # gate: ignore SG001 until=2027-03-01 owner=vitor (motivo)
+# Depois da data a exceção deixa de valer e o achado volta a contar (e a reprovar).
+_OPCOES_EXCECAO = {"until": "until", "expires": "until", "owner": "owner"}
+VENCE_EM_BREVE_DIAS = 30
+
+
+def _hoje() -> date:
+    return date.today()
+
+
+def _separa_opcoes(tokens) -> tuple[set[str], dict[str, str]]:
+    """Separa as regras ('SG001') das opções ('until=...', 'owner=...')."""
+    regras, opcoes = set(), {}
+    for t in tokens:
+        chave, sep, valor = t.partition("=")
+        if sep and valor and chave.lower() in _OPCOES_EXCECAO:
+            opcoes[_OPCOES_EXCECAO[chave.lower()]] = valor
+        else:
+            regras.add(t)
+    return regras, opcoes
+
+
+def _parse_inline_completo(texto: str) -> tuple[set[str], dict[str, str]] | None:
+    """Como _parse_inline, mas devolve também as opções (until, owner)."""
+    m = INLINE_RE.search(texto)
+    if not m:
+        return None
+    resto = re.split(r"\(|--|—|-->|\*/|#}", m.group(1), maxsplit=1)[0]
+    return _separa_opcoes(t for t in re.split(r"[\s,]+", resto.strip()) if t)
+
+
 def _parse_inline(texto: str) -> set[str] | None:
     """
     Devolve None se a linha não tem 'gate: ignore'.
     Devolve set() se ignora tudo, ou {'SG001', ...} se só algumas regras.
     O motivo pode vir depois de '(' ou '--':  # gate: ignore SG001 (é teste)
     """
-    m = INLINE_RE.search(texto)
-    if not m:
-        return None
-    resto = re.split(r"\(|--|—|-->|\*/|#}", m.group(1), maxsplit=1)[0]
-    return {t for t in re.split(r"[\s,]+", resto.strip()) if t}
+    p = _parse_inline_completo(texto)
+    return None if p is None else p[0]
 
 
-def apply_inline_ignores(findings: list[Finding], cache: LineCache) -> tuple[list[Finding], int]:
+def _estado_validade(ate) -> tuple[str, str]:
+    """
+    ('', '') se a exceção não tem validade. Senão (estado, data em AAAA-MM-DD):
+    'ok', 'vencendo' (vence em até VENCE_EM_BREVE_DIAS), 'vencida' ou 'invalida'.
+    """
+    if ate is None or ate == "":
+        return "", ""
+    if isinstance(ate, datetime):
+        ate = ate.date()
+    if not isinstance(ate, date):
+        try:
+            ate = date.fromisoformat(str(ate).strip())
+        except ValueError:
+            return "invalida", str(ate)
+    dias = (ate - _hoje()).days
+    if dias < 0:
+        return "vencida", ate.isoformat()
+    return ("vencendo" if dias <= VENCE_EM_BREVE_DIAS else "ok"), ate.isoformat()
+
+
+def _excecao_vale(f: Finding, opcoes: dict, onde: str, regras: str, avisos: list | None) -> bool:
+    """
+    Confere a validade de uma exceção que bateu com o achado. Exceção vencida ou
+    com data inválida NÃO vale: o achado fica, marcado com o motivo.
+    """
+    estado, data = _estado_validade(opcoes.get("until"))
+    if estado in ("vencida", "invalida"):
+        f.message += (M(" [exceção vencida em {data}]", data=data) if estado == "vencida"
+                      else M(" [exceção com data inválida: {data}]", data=data))
+    if estado in ("vencida", "invalida", "vencendo") and avisos is not None:
+        aviso = {"estado": estado, "onde": onde, "regras": regras, "ate": data,
+                 "responsavel": str(opcoes.get("owner") or "")}
+        if aviso not in avisos:
+            avisos.append(aviso)
+    return estado not in ("vencida", "invalida")
+
+
+def apply_inline_ignores(findings: list[Finding], cache: LineCache,
+                         avisos: list | None = None) -> tuple[list[Finding], int]:
     mantidos, removidos = [], 0
     for f in findings:
-        regras = None
+        achado, linha_com = None, 0
         if f.file and f.line and not f.file.startswith("("):
-            regras = _parse_inline(cache.line(f.file, f.line))
-            if regras is None and f.line > 1:
+            achado, linha_com = _parse_inline_completo(cache.line(f.file, f.line)), f.line
+            if achado is None and f.line > 1:
                 anterior = cache.line(f.file, f.line - 1)
                 if anterior.lstrip().startswith(COMMENT_STARTS):
-                    regras = _parse_inline(anterior)
-        if regras is not None and (not regras or f.rule in regras):
-            removidos += 1
-        else:
-            mantidos.append(f)
+                    achado, linha_com = _parse_inline_completo(anterior), f.line - 1
+        if achado is not None:
+            regras, opcoes = achado
+            if (not regras or f.rule in regras) and _excecao_vale(
+                    f, opcoes, f"{f.file}:{linha_com}", ", ".join(sorted(regras)) or "*", avisos):
+                removidos += 1
+                continue
+        mantidos.append(f)
     return mantidos, removidos
 
 
@@ -2685,6 +2755,8 @@ class GateResult:
     failed: list[str] = field(default_factory=list)
     ignored_count: int = 0        # removidos pela lista ignore (.toml / --ignore)
     inline_ignored: int = 0       # removidos por "# gate: ignore" no código
+    # exceções com validade que pedem atenção: vencidas, com data inválida ou vencendo
+    excecoes_avisos: list = field(default_factory=list)
     gitignored_count: int = 0     # em arquivos que o .gitignore ignora
     baseline_count: int = 0       # já existiam (baseline)
     baseline_resolved: int = 0    # estavam no baseline e sumiram
@@ -2867,32 +2939,56 @@ def also_text(f: Finding) -> str:
     return ", ".join(dict.fromkeys(nomes))  # sem repetir, na ordem
 
 
-def apply_ignore(findings: list[Finding], ignore: list[str]) -> tuple[list[Finding], int]:
+def _item_de_excecao(item) -> tuple[str, dict]:
+    """
+    Item da lista ignore -> ("REGRA[:arquivo[:linha]]", opções). Aceita:
+      "SG001:app.py"                                    texto simples
+      "SG001:app.py until=2027-03-01 owner=vitor"       texto com validade
+      { rule = "SG001:app.py", until = 2027-03-01, owner = "vitor", reason = "..." }
+    """
+    if isinstance(item, dict):
+        opcoes = {k: item[k] for k in ("until", "owner") if item.get(k) not in (None, "")}
+        if "expires" in item and "until" not in opcoes:
+            opcoes["until"] = item["expires"]
+        return str(item.get("rule", "")).strip(), opcoes
+    tokens = str(item).split()
+    if not tokens:
+        return "", {}
+    _, opcoes = _separa_opcoes(tokens[1:])
+    return tokens[0], opcoes
+
+
+def apply_ignore(findings: list[Finding], ignore: list,
+                 avisos: list | None = None) -> tuple[list[Finding], int]:
     """
     Remove falsos alarmes da lista ignore. Cada item pode ser:
       "B101"                  -> ignora essa regra em todo lugar
       "SG001:app.py"          -> ignora essa regra só nesse arquivo
       "SG001:app.py:12"       -> ignora essa regra só nessa linha
+    Com validade (until=AAAA-MM-DD), depois da data a exceção deixa de valer.
     """
     if not ignore:
         return findings, 0
     regras = []
     for item in ignore:
-        partes = str(item).split(":")
+        texto, opcoes = _item_de_excecao(item)
+        if not texto:
+            continue
+        partes = texto.split(":")
         regra = partes[0].strip()
         arq = _posix(partes[1].strip()) if len(partes) > 1 else ""
         lin = int(partes[2]) if len(partes) > 2 and partes[2].strip().isdigit() else 0
-        regras.append((regra, arq, lin))
+        regras.append((regra, arq, lin, opcoes, texto))
     mantidos, removidos = [], 0
     for f in findings:
         arq_f = _posix(f.file)
-        bate = any(
-            f.rule == regra
-            and (not arq or arq_f.endswith(arq))
-            and (not lin or f.line == lin)
-            for regra, arq, lin in regras
-        )
-        if bate:
+        bate = [
+            (opcoes, texto) for regra, arq, lin, opcoes, texto in regras
+            if f.rule == regra and (not arq or arq_f.endswith(arq)) and (not lin or f.line == lin)
+        ]
+        # vale se ALGUMA exceção que bate ainda está no prazo
+        onde = T("lista ignore (security_gate.toml / --ignore)")
+        if bate and any([_excecao_vale(f, o, onde, t, avisos) for o, t in bate]):
             removidos += 1
         else:
             mantidos.append(f)
@@ -3011,8 +3107,8 @@ def run_gate(ctx: ScanContext, fail_on: list[str], only: list[str] | None,
 
     cache = LineCache(ctx.root)
     achados = dedupe(brutos)
-    achados, result.inline_ignored = apply_inline_ignores(achados, cache)
-    achados, result.ignored_count = apply_ignore(achados, ignore or [])
+    achados, result.inline_ignored = apply_inline_ignores(achados, cache, result.excecoes_avisos)
+    achados, result.ignored_count = apply_ignore(achados, ignore or [], result.excecoes_avisos)
     if baseline is not None:
         achados, result.baseline_count, resolvidos = apply_baseline(achados, baseline, cache)
         # no modo --changed, nem tudo foi analisado; "resolvidos" não faz sentido
@@ -3044,6 +3140,26 @@ def count_by_severity(findings: list[Finding]) -> dict[str, int]:
 
 def _resultado(passou: bool) -> str:
     return T("PASSOU") if passou else T("REPROVOU")
+
+
+def _avisos_por_estado(result: GateResult) -> tuple[list[dict], list[dict]]:
+    """(vencidas ou com data inválida, vencendo em breve)."""
+    vencidas = [a for a in result.excecoes_avisos if a["estado"] in ("vencida", "invalida")]
+    vencendo = [a for a in result.excecoes_avisos if a["estado"] == "vencendo"]
+    return vencidas, vencendo
+
+
+def _texto_aviso_excecao(a: dict) -> str:
+    if a["estado"] == "vencida":
+        txt = T("{onde} [{regras}] venceu em {data}", onde=a["onde"], regras=a["regras"], data=a["ate"])
+    elif a["estado"] == "invalida":
+        txt = T("{onde} [{regras}] data inválida: {data} (use AAAA-MM-DD)",
+                onde=a["onde"], regras=a["regras"], data=a["ate"])
+    else:
+        txt = T("{onde} [{regras}] vence em {data}", onde=a["onde"], regras=a["regras"], data=a["ate"])
+    if a["responsavel"]:
+        txt += T(" — responsável: {nome}", nome=a["responsavel"])
+    return txt
 
 
 def print_report(result: GateResult, fail_on: list[str]) -> None:
@@ -3083,6 +3199,17 @@ def print_report(result: GateResult, fail_on: list[str]) -> None:
         if result.ignored_count:
             print(f"{C.GRAY}" + T("Ignorados pela lista de exceções: {n}",
                                   n=result.ignored_count) + C.END)
+        vencidas, vencendo = _avisos_por_estado(result)
+        if vencidas:
+            print(f"{C.YELLOW}" + T("Exceções vencidas (os achados voltaram a contar): {n}",
+                                    n=len(vencidas)) + C.END)
+            for a in vencidas:
+                print(f"{C.YELLOW}  • {_texto_aviso_excecao(a)}{C.END}")
+        if vencendo:
+            print(f"{C.GRAY}" + T("Exceções que vencem em até {d} dias: {n}",
+                                  d=VENCE_EM_BREVE_DIAS, n=len(vencendo)) + C.END)
+            for a in vencendo:
+                print(f"{C.GRAY}  • {_texto_aviso_excecao(a)}{C.END}")
         politica = T("reprova se houver {sevs}", sevs=", ".join(fail_on))
         if result.strict:
             politica += T(" — modo estrito (scanner com erro também reprova)")
@@ -3185,6 +3312,7 @@ def to_dict(result: GateResult) -> dict:
         "ignorados_no_codigo": result.inline_ignored,
         "ignorados_pelo_gitignore": result.gitignored_count,
         "ignorados_por_excecao": result.ignored_count,
+        "excecoes_com_validade": result.excecoes_avisos,
         "tempo_por_scanner_s": result.timings,
         "tempo_total_s": result.total_seconds,
         "contagem": count_by_severity(result.findings),
@@ -3222,6 +3350,14 @@ def to_markdown(result: GateResult) -> str:
                         n=result.gitignored_count))
     if result.ignored_count:
         linhas.append(T("- **Ignorados por exceção:** {n}", n=result.ignored_count))
+    vencidas, vencendo = _avisos_por_estado(result)
+    if vencidas:
+        linhas.append(T("- **Exceções vencidas (os achados voltaram a contar):** {n}", n=len(vencidas)))
+        linhas += [f"  - {_texto_aviso_excecao(a)}" for a in vencidas]
+    if vencendo:
+        linhas.append(T("- **Exceções que vencem em até {d} dias:** {n}",
+                        d=VENCE_EM_BREVE_DIAS, n=len(vencendo)))
+        linhas += [f"  - {_texto_aviso_excecao(a)}" for a in vencendo]
     linhas.append(T("- **Tempo total:** {s:.1f}s", s=result.total_seconds))
     linhas += [
         "",
@@ -3599,6 +3735,11 @@ def to_html(result: GateResult) -> str:
         meta.append((T("Em arquivos do .gitignore"), str(result.gitignored_count)))
     if result.ignored_count:
         meta.append((T("Ignorados por exceção"), str(result.ignored_count)))
+    vencidas, vencendo = _avisos_por_estado(result)
+    if vencidas:
+        meta.append((T("Exceções vencidas"), str(len(vencidas))))
+    if vencendo:
+        meta.append((T("Exceções vencendo"), str(len(vencendo))))
     meta_html = "".join(f"<li><b>{e(k)}</b><span>{e(v)}</span></li>" for k, v in meta)
 
     tiles = [
@@ -3889,7 +4030,11 @@ strict = false
 #   "B101"              -> ignora a regra no projeto todo
 #   "SG001:app.py"      -> ignora só nesse arquivo
 #   "SG001:app.py:12"   -> ignora só nessa linha
-# Dica: para um caso só, prefira o comentário na linha:  # gate: ignore SG001 (motivo)
+# Com validade: depois da data a exceção deixa de valer e o achado volta a contar
+#   "SG001:app.py until=2027-03-01 owner=vitor"
+#   { rule = "SG001:app.py", until = 2027-03-01, owner = "vitor", reason = "..." }
+# Dica: para um caso só, prefira o comentário na linha:
+#   # gate: ignore SG001 until=2027-03-01 owner=vitor (motivo)
 ignore = []
 
 [custom]
@@ -3968,7 +4113,11 @@ strict = false
 #   "B101"              -> ignore the rule in the whole project
 #   "SG001:app.py"      -> ignore it only in this file
 #   "SG001:app.py:12"   -> ignore it only on this line
-# Tip: for a single case, prefer a comment on the line:  # gate: ignore SG001 (reason)
+# With an expiry date: after it the exception stops working and the finding counts again
+#   "SG001:app.py until=2027-03-01 owner=vitor"
+#   { rule = "SG001:app.py", until = 2027-03-01, owner = "vitor", reason = "..." }
+# Tip: for a single case, prefer a comment on the line:
+#   # gate: ignore SG001 until=2027-03-01 owner=vitor (reason)
 ignore = []
 
 [custom]
@@ -4099,8 +4248,8 @@ def load_config(target: str, explicit: str | None) -> tuple[dict, str]:
                                            arquivo=caminho.name))
             return {}, ""
     try:
-        with open(caminho, "rb") as fh:
-            return tomllib.load(fh), str(caminho)
+        # utf-8-sig: aceita o arquivo salvo com BOM (comum no Windows)
+        return tomllib.loads(caminho.read_text(encoding="utf-8-sig")), str(caminho)
     except Exception as e:  # noqa: BLE001
         print(f"{C.YELLOW}{T('aviso:')}{C.END} " + T("erro lendo {arquivo}: {erro}. Ignorando.",
                                        arquivo=caminho, erro=e))
@@ -4591,6 +4740,15 @@ _EN: dict[str, str] = {
     "Em arquivos do .gitignore (não contam): {n} — use --no-gitignore para incluir":
         "In .gitignore'd files (don't count): {n} — use --no-gitignore to include them",
     "Ignorados pela lista de exceções: {n}": "Ignored by the exception list: {n}",
+    "Exceções vencidas (os achados voltaram a contar): {n}":
+        "Expired exceptions (their findings count again): {n}",
+    "Exceções que vencem em até {d} dias: {n}": "Exceptions expiring within {d} days: {n}",
+    "{onde} [{regras}] venceu em {data}": "{onde} [{regras}] expired on {data}",
+    "{onde} [{regras}] data inválida: {data} (use AAAA-MM-DD)":
+        "{onde} [{regras}] invalid date: {data} (use YYYY-MM-DD)",
+    "{onde} [{regras}] vence em {data}": "{onde} [{regras}] expires on {data}",
+    " — responsável: {nome}": " — owner: {nome}",
+    "lista ignore (security_gate.toml / --ignore)": "ignore list (security_gate.toml / --ignore)",
     "reprova se houver {sevs}": "fails on {sevs}",
     " — modo estrito (scanner com erro também reprova)":
         " — strict mode (a scanner error also fails)",
@@ -4624,6 +4782,9 @@ _EN: dict[str, str] = {
     "- **Ignorados no código (gate: ignore):** {n}": "- **Ignored in code (gate: ignore):** {n}",
     "- **Em arquivos do .gitignore (não contam):** {n}": "- **In .gitignore'd files (don't count):** {n}",
     "- **Ignorados por exceção:** {n}": "- **Ignored by exception:** {n}",
+    "- **Exceções vencidas (os achados voltaram a contar):** {n}":
+        "- **Expired exceptions (their findings count again):** {n}",
+    "- **Exceções que vencem em até {d} dias:** {n}": "- **Exceptions expiring within {d} days:** {n}",
     "- **Tempo total:** {s:.1f}s": "- **Total time:** {s:.1f}s",
     "## Achados": "## Findings",
     "| Severidade | Ferramenta | Regra | Local | Problema | Como corrigir |":
@@ -4697,6 +4858,8 @@ _EN: dict[str, str] = {
     "Ignorados no código": "Ignored in code",
     "Em arquivos do .gitignore": "In .gitignore'd files",
     "Ignorados por exceção": "Ignored by exception",
+    "Exceções vencidas": "Expired exceptions",
+    "Exceções vencendo": "Expiring exceptions",
     "Achados": "Findings",
     "Bloqueantes": "Blocking",
     "Tempo total": "Total time",
@@ -4866,6 +5029,8 @@ _EN: dict[str, str] = {
     "testa a lógica do gate sem precisar dos scanners": "test the gate's logic without the scanners",
     # --- mensagens dos achados (montadas com valores) ------------------------ #
     " [arquivo de teste: era {sev}]": " [test file: was {sev}]",
+    " [exceção vencida em {data}]": " [exception expired on {data}]",
+    " [exceção com data inválida: {data}]": " [exception with invalid date: {data}]",
     " [código de exemplo: era {sev}]": " [example code: was {sev}]",
     "{pacote} {versao}: {vid} — dependência vulnerável": "{pacote} {versao}: {vid} — vulnerable dependency",
     " (corrigido em {versoes})": " (fixed in {versoes})",
