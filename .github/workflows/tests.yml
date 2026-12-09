@@ -44,5 +44,9 @@ jobs:
       - name: Auto-teste
         run: python security_gate.py --self-test
 
+      # O gate passa no próprio código (regras próprias: não precisa instalar nada)
+      - name: Gate no próprio repositório
+        run: python security_gate.py . --only custom --exclude
+
       - name: Comando instalado
         run: security-gate --version

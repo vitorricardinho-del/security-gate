@@ -138,7 +138,7 @@ def test_regras_sql_podem_ser_desligadas(projeto):
 
 
 def test_chave_de_api_em_sql_tambem_e_acusada(projeto):
-    texto = "insert into cfg values ('AIzaSyA1234567890abcdefghijklmnopqrstuv');\n"
+    texto = "insert into cfg values ('AIzaSyA1234567890abcdefghijklmnopqrstuv');\n"  # gate: ignore SG011 gcp-api-key (chave falsa de propósito: o teste prova que a regra pega)
     assert regras(_sql(projeto, texto)) == {"SG011"}
 
 

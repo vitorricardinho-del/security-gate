@@ -69,8 +69,10 @@ Também corrigido, mas fora da conta porque não reprova (MEDIUM): `def
 render_template_string(...)`, a própria definição da função no código do Flask,
 era acusada pela SG006.
 
-Alarme falso que continua: 3 hashes bcrypt em **comentários** do NodeGoat,
-apontados pela regra `detected-bcrypt-hash` do semgrep.
+Alarme falso que continuava na v5.13: 3 hashes bcrypt em **comentários** do
+NodeGoat, apontados pela regra `detected-bcrypt-hash` do semgrep. Corrigido na
+v5.14 (hash bcrypt em comentário é descartado; conferido com saída sintética do
+semgrep, sem rodar o registry de novo).
 
 ### Outras correções que o benchmark mostrou
 

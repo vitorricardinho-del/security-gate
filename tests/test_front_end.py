@@ -154,7 +154,7 @@ def test_source_maps(projeto, nome, codigo, esperado):
 def test_minificado_so_procura_segredo(projeto):
     raiz = projeto({
         "static/jquery.min.js": "a.innerHTML=b;eval(c);document.write(d)\n",
-        "static/app.min.js": "const k='AIzaSyA1234567890abcdefghijklmnopqrstuv'\n",
+        "static/app.min.js": "const k='AIzaSyA1234567890abcdefghijklmnopqrstuv'\n",  # gate: ignore SG011 gcp-api-key (chave falsa de propósito: o teste prova que a regra pega)
     })
     assert regras(rodar_custom(raiz)) == {"SG011"}
 

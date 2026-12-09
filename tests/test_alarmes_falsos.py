@@ -32,7 +32,7 @@ def test_codigo_do_app_continua_acusado(projeto):
 
 
 def test_segredo_em_biblioteca_continua_acusado(projeto):
-    chave = "AIzaSyA1234567890abcdefghijklmnopqrstuv"
+    chave = "AIzaSyA1234567890abcdefghijklmnopqrstuv"  # gate: ignore SG011 gcp-api-key (chave falsa de propósito: o teste prova que a regra pega)
     raiz = projeto({"static/jquery.js": f"var k = '{chave}';\n"})
     assert regras(rodar_custom(raiz)) == {"SG011"}
 
@@ -85,7 +85,7 @@ def test_secret_key_em_arquivo_de_teste_vira_low(projeto):
 
 
 def test_chave_de_servico_em_teste_continua_grave(projeto):
-    chave = "AIzaSyA1234567890abcdefghijklmnopqrstuv"
+    chave = "AIzaSyA1234567890abcdefghijklmnopqrstuv"  # gate: ignore SG011 gcp-api-key (chave falsa de propósito: o teste prova que a regra pega)
     (a,) = rodar_custom(projeto({"tests/test_api.py": f"KEY = '{chave}'\n"}))
     assert a.rule == "SG011" and a.severity != "LOW"
 

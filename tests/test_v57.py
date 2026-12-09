@@ -79,7 +79,7 @@ def test_string_de_verdade_continua_contando(projeto):
 
 
 def test_chave_em_docstring_continua_vazada(projeto):
-    codigo = '"""Use a chave sk-proj-A1b2C3d4E5f6G7h8I9j0K1l2M3."""\n'
+    codigo = '"""Use a chave sk-proj-A1b2C3d4E5f6G7h8I9j0K1l2M3."""\n'  # gate: ignore SG011 (chave falsa de propósito: o teste prova que a regra pega)
     assert regras(rodar_custom(projeto({"a.py": codigo}))) == {"SG011"}
 
 
@@ -119,7 +119,7 @@ def test_arquivo_de_teste_vira_aviso(projeto, nome):
 
 
 def test_segredo_em_arquivo_de_teste_continua_grave(projeto):
-    codigo = "CHAVE = 'AIzaSyA1234567890abcdefghijklmnopqrstuv'\n"
+    codigo = "CHAVE = 'AIzaSyA1234567890abcdefghijklmnopqrstuv'\n"  # gate: ignore SG011 gcp-api-key (chave falsa de propósito: o teste prova que a regra pega)
     (f,) = rodar_custom(projeto({"tests/test_ia.py": codigo}))
     assert f.rule == "SG011" and f.severity == "CRITICAL"
 

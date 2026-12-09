@@ -3,6 +3,55 @@
 Formato baseado em [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/).
 Versões seguem [SemVer](https://semver.org/lang/pt-BR/): `MAIOR.MENOR.CORREÇÃO`.
 
+## [5.14.0] — 2026-12-09
+
+Menos ruído em MEDIUM/LOW nos apps limpos do benchmark (pallets/flask,
+microblog, node-express-realworld). A camada que reprova (HIGH/CRITICAL) não
+mudou. No flask, os 3 avisos MEDIUM de `examples/` viram LOW; no microblog, o
+SG033 da `base.html:99` some.
+
+### Adicionado
+- Código em `examples/`, `example/`, `samples/`, `sample/`, `demo/`, `demos/`,
+  `tutorial/` e `tutorials/` (em qualquer nível do caminho) é tratado como
+  arquivo de teste: achados das regras próprias, do bandit e do semgrep viram
+  LOW, com a marca `[código de exemplo: era MEDIUM]`. Segredo vazado continua
+  grave. Ligado por padrão; desliga com `exclude_examples = false` no
+  `security_gate.toml` ou com `--no-exclude-examples`.
+- Auto-teste passo 30.
+
+### Corrigido (alarmes falsos)
+- SG033 (XSS) não acusa mais string fixa com `{{ ... }}` do Jinja dentro
+  (`el.innerHTML = '<img src="{{ url_for('static', filename='x.gif') }}">'`):
+  as aspas aninhadas enganavam a exceção de "texto fixo". O `{{ __html: ... }}`
+  do React continua sendo analisado normalmente.
+- SG033 não acusa mais atribuição quebrada em duas linhas quando o valor da
+  linha de baixo é texto fixo (`el.innerHTML =` / `'<p>carregando</p>';`).
+  Variável, `${...}`, concatenação e chamada de função continuam acusadas.
+- Hash bcrypt em **comentário** (regra `detected-bcrypt-hash` do semgrep) não
+  vira mais achado: é hash de senha, não credencial viva. Se o semgrep não
+  devolver o texto da linha (`requires login`), o gate lê a linha do arquivo.
+  As outras regras de segredo (api key, private key...) continuam valendo em
+  comentário.
+- SG010 (`|safe`) só acusa dentro de `{{ ... }}` ou `{% ... %}`. Antes acusava
+  o texto "Filtro |safe no template" dentro do próprio relatório HTML do gate
+  (e qualquer página que só citasse `|safe`).
+
+### Projeto
+- O repositório passa no próprio gate: o CI (`tests.yml`) roda
+  `security_gate.py . --only custom --exclude` a cada push.
+- `publish.yml`: `pypa/gh-action-pypi-publish` presa pelo hash do commit
+  (v1.14.3), e não pela etiqueta `release/v1` (SG049).
+- As chaves falsas que os testes usam de propósito estão marcadas na própria
+  linha com `# gate: ignore REGRA (motivo)`.
+
+### Corrigido
+- pip-audit em projeto **sem `requirements.txt`** auditava o Python que roda o
+  gate (pip, semgrep, mcp...), e não o projeto: reprovava por pacotes que nem
+  eram do app, com o local `(ambiente)`. Agora audita o `pyproject.toml`
+  (tabela `[project]`) quando existe, e pula com aviso quando não há nenhum dos
+  dois. O achado aponta a linha do pacote no `pyproject.toml`. Para Poetry,
+  Pipfile e lockfiles, o osv-scanner continua cobrindo.
+
 ## [5.13.0] — 2026-12-07
 
 Versão guiada por um benchmark com 8 apps reais do GitHub. Detalhes em

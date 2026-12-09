@@ -22,7 +22,7 @@ CASOS = [
      "app.secret_key = os.environ['SECRET_KEY']\n"),
     ("SG002", "config.py", "app.config['SECRET_KEY'] = 'super-secreta'\n",
      "app.config['SECRET_KEY'] = os.getenv('SECRET_KEY')\n"),
-    ("SG003", "db.py", "sb = create_client('https://x.supabase.co', 'eyJhbGciOiJIUzI1NiJ9.x.y')\n",
+    ("SG003", "db.py", "sb = create_client('https://x.supabase.co', 'eyJhbGciOiJIUzI1NiJ9.x.y')\n",  # gate: ignore SG003 (chave falsa de propósito: o teste prova que a regra pega)
      "sb = create_client(os.getenv('SUPABASE_URL'), os.getenv('SUPABASE_KEY'))\n"),
     ("SG004", "db.py", 'cur.execute(f"SELECT * FROM u WHERE id = {uid}")\n',
      'cur.execute("SELECT * FROM u WHERE id = ?", (uid,))\n'),
@@ -38,9 +38,9 @@ CASOS = [
     ("SG010", "templates/a.html", "<div>{{ texto|safe }}</div>\n", "<div>{{ texto }}</div>\n"),
     ("SG010", "templates/b.html", "<div>{{ x | tojson }}{{ y|safe }}</div>\n",
      "<script>var d = {{ dados | tojson | safe }};</script>\n"),
-    ("SG011", "ia.py", "CHAVE = 'AIzaSyA1234567890abcdefghijklmnopqrstuv'\n",
+    ("SG011", "ia.py", "CHAVE = 'AIzaSyA1234567890abcdefghijklmnopqrstuv'\n",  # gate: ignore SG011 gcp-api-key (chave falsa de propósito: o teste prova que a regra pega)
      "CHAVE = os.getenv('GEMINI_API_KEY')\n"),
-    ("SG011", "static/ia.js", "const k = 'sk-proj-abcdefghijklmnopqrstuvwx';\n",
+    ("SG011", "static/ia.js", "const k = 'sk-proj-abcdefghijklmnopqrstuvwx';\n",  # gate: ignore SG011 (chave falsa de propósito: o teste prova que a regra pega)
      "const k = await buscarChaveDoBackend();\n"),
     ("SG012", "static/db.js", "// usar a service_role aqui\nconst modo = 'service_role';\n",
      "const modo = 'anon';\n"),
@@ -134,7 +134,7 @@ def test_linha_comentada_nao_conta(projeto):
 
 
 def test_chave_em_comentario_continua_vazada(projeto):
-    raiz = projeto({"static/a.js": "// const k = 'AIzaSyA1234567890abcdefghijklmnopqrstuv'\n"})
+    raiz = projeto({"static/a.js": "// const k = 'AIzaSyA1234567890abcdefghijklmnopqrstuv'\n"})  # gate: ignore SG011 gcp-api-key (chave falsa de propósito: o teste prova que a regra pega)
     assert regras(rodar_custom(raiz)) == {"SG011"}
 
 

@@ -415,6 +415,28 @@ outro arquivo, e o gate procura em todos (até no modo `--changed`).
 
 Arquivos de teste (`tests/`, `test_*.py`) não entram nessas regras.
 
+### Novidades da v5.14: menos alarme falso
+
+**Código de exemplo só avisa.** Achados em `examples/`, `samples/`, `demo/`,
+`tutorial/` (e no singular/plural) viram `LOW`, como em arquivo de teste:
+esse código não é o app que vai para produção. Segredo vazado continua grave.
+Para tratar essas pastas como produção:
+
+```bash
+security-gate . --no-exclude-examples
+```
+
+Ou `exclude_examples = false` no `security_gate.toml`.
+
+Também: o SG033 não acusa mais `innerHTML` com texto fixo que tem
+`{{ url_for(...) }}` do Jinja dentro ou que quebra em duas linhas, e o hash
+bcrypt em comentário (semgrep) deixou de ser achado. O SG010 só acusa `|safe`
+dentro de `{{ ... }}` / `{% ... %}` (antes acusava o próprio relatório HTML).
+
+**pip-audit só audita o projeto.** Sem `requirements.txt`, ele auditava o
+Python que roda o gate e reprovava por pacotes que não eram do app. Agora usa
+o `pyproject.toml` (com `[project]`) ou pula com aviso.
+
 ### Novidades da v5.13: medido em apps reais
 
 Rodei o gate em 8 apps do GitHub: 5 vulneráveis de propósito (NodeGoat,
@@ -717,6 +739,7 @@ report_md = "relatorio_seguranca.md"
 ai_prompt = "corrigir.txt"
 quiet = false
 ignore = ["SG015:app.py"] # falsos alarmes já analisados
+exclude_examples = true   # examples/, demo/, tutorial/ só avisam (LOW)
 
 [custom]
 disable = []              # ex: ["SG006"]

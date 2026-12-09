@@ -75,7 +75,7 @@ from pathlib import Path
 from collections.abc import Callable
 from urllib.parse import quote
 
-__version__ = "5.13.0"
+__version__ = "5.14.0"
 
 # --------------------------------------------------------------------------- #
 # Saída em UTF-8 (evita erro de símbolos no terminal do Windows)
@@ -255,6 +255,7 @@ class ScanContext:
     supabase_url: str = ""              # --supabase-live: projeto a testar ao vivo
     supabase_key: str = ""              # chave anon/publishable (pública)
     supabase_public: set[str] = field(default_factory=set)  # tabelas/buckets públicos de propósito
+    examples_low: bool = True           # examples/, demo/, tutorial/... só avisam (LOW)
 
     def changed_abs(self, exts: set[str] | None = None) -> list[str]:
         """Arquivos alterados (caminho completo), filtrando por extensão."""
@@ -335,6 +336,14 @@ def _pkg_regex(nome: str) -> re.Pattern:
 _MANIFESTOS = {"requirements.txt", "pyproject.toml", "pipfile", "setup.cfg", "setup.py",
                "package.json"}
 
+
+def _pyproject_com_dependencias(caminho: Path) -> bool:
+    """pyproject.toml com a tabela [project] (PEP 621), que o pip-audit sabe auditar."""
+    try:
+        texto = caminho.read_text(encoding="utf-8-sig", errors="ignore")
+    except OSError:
+        return False
+    return re.search(r"(?m)^\s*\[project\]\s*(#.*)?$", texto) is not None
 
 def _dep_line(caminho: str, nome: str, cache: dict) -> tuple[int, bool]:
     """
@@ -440,6 +449,10 @@ MAX_FILE_BYTES = 1_000_000
 
 # texto fixo em JS: '...', "..." ou `...` sem ${...} (não é XSS)
 _JS_TEXTO_FIXO = r"""('[^'\n]*'|"[^"\n]*"|`[^`$]*`)"""
+# expressão {{ ... }} do Jinja (não o {{ __html: ... }} do React)
+_JINJA_EXPR_RE = re.compile(r"\{\{(?!\s*__html\b)[^{}]*?\}\}")
+# linha que termina pedindo o valor na linha seguinte: '=', '+=', '(', ',' ou ':'
+_LINHA_CONTINUA_RE = re.compile(r"(\+?=|[(,:])\s*$")
 
 LINE_RULES = [
     {
@@ -506,7 +519,8 @@ LINE_RULES = [
     },
     {
         "id": "SG010", "sev": "MEDIUM", "ext": TEMPLATE_EXT,
-        "re": re.compile(r"\|\s*safe\b"),
+        # só dentro de {{ ... }} / {% ... %}: o texto da página pode só citar "|safe"
+        "re": re.compile(r"\{[{%][^}]*?\|\s*safe\b"),
         # tojson já escapa < > & ' — o |safe depois dele é seguro (padrão do Flask)
         "strip": re.compile(r"\btojson\s*\|\s*safe\b"),
         "msg": "Filtro |safe no template (desliga a proteção contra XSS)",
@@ -613,6 +627,11 @@ LINE_RULES = [
                          r"|\$\([^)]*\)\.html\((?!\s*[)'\"])"
                          r"|\bv-html\s*=|\{@html\s|\bset:html\s*="
                          r"|\bbypassSecurityTrust(Html|Script|Url|ResourceUrl|Style)\("),
+        # {{ url_for('static', ...) }} do Jinja dentro da string tem aspas aninhadas:
+        # sai antes de testar (o {{ __html: ... }} do React fica)
+        "strip": _JINJA_EXPR_RE,
+        # 'el.innerHTML =' com o valor na linha de baixo: junta as duas
+        "continua": True,
         "unless": re.compile(r"(?i)DOMPurify|sanitize|purify|\bxss\("),
         "msg": "HTML montado com dado dinâmico e inserido na página sem limpar (risco de XSS)",
         "fix": "Mostre texto com textContent / {variavel} (o React e o Vue já escapam). Se "
@@ -1002,6 +1021,14 @@ def _is_comment(line: str, ext: str) -> bool:
     return False
 
 
+def _proxima_linha_de_codigo(lines: list[str], n: int, ext: str) -> str:
+    """A primeira linha não vazia depois da linha n (a partir de 1), sem comentário."""
+    for linha in lines[n:n + 3]:
+        if linha.strip():
+            return "" if _is_comment(linha, ext) else linha.strip()
+    return ""
+
+
 def _py_sem_comentarios(texto: str) -> list[str]:
     """
     As linhas do .py com docstrings apagadas e o '# comentário' do fim da linha
@@ -1088,6 +1115,15 @@ def _eh_arquivo_de_teste(rel: str) -> bool:
     return (any(p in ("tests", "test", "__tests__", "spec") for p in partes[:-1])
             or nome.startswith("test_") or re.search(r"_test\.py$|\.(test|spec)\.[jt]sx?$", nome)
             is not None)
+
+
+_PASTAS_DE_EXEMPLO = {"examples", "example", "samples", "sample", "demo", "demos",
+                      "tutorial", "tutorials"}
+
+
+def _eh_codigo_de_exemplo(rel: str) -> bool:
+    """Arquivo dentro de examples/, samples/, demo/, tutorial/... (em qualquer nível)."""
+    return any(p.lower() in _PASTAS_DE_EXEMPLO for p in _posix(rel).split("/")[:-1])
 
 
 # Chave de serviço vazada continua grave até em arquivo de teste. A SECRET_KEY
@@ -1746,6 +1782,11 @@ def run_custom(ctx: ScanContext) -> list[Finding]:
                         and not _ATRIBUTO_ON_RE.search(linha)):
                     continue
                 alvo = r["strip"].sub("", texto_regra) if r.get("strip") else texto_regra
+                if r.get("continua") and _LINHA_CONTINUA_RE.search(alvo):
+                    prox = _proxima_linha_de_codigo(lines, n, ext)
+                    if prox:
+                        prox = r["strip"].sub("", prox) if r.get("strip") else prox
+                        alvo = alvo.rstrip() + " " + prox
                 if r["re"].search(alvo) and not (r.get("unless") and r["unless"].search(texto_regra)):
                     findings.append(Finding(
                         tool="custom", severity=r["sev"], rule=r["id"],
@@ -1819,6 +1860,11 @@ def run_custom(ctx: ScanContext) -> list[Finding]:
                 and _eh_arquivo_de_teste(f.file)):
             f.message += M(" [arquivo de teste: era {sev}]", sev=f.severity)
             f.severity = "LOW"
+        # código de exemplo/tutorial/demo também não é o app: mesma regra
+        elif (ctx.examples_low and f.rule not in _REGRAS_DE_SEGREDO
+                and f.severity not in ("LOW", "INFO") and _eh_codigo_de_exemplo(f.file)):
+            f.message += M(" [código de exemplo: era {sev}]", sev=f.severity)
+            f.severity = "LOW"
 
     checar_gitignore = ctx.changed is None or any(
         Path(r).name in (".gitignore", ".env") for r in ctx.changed)
@@ -1868,11 +1914,17 @@ def run_bandit(ctx: ScanContext) -> list[Finding]:
 def run_pip_audit(ctx: ScanContext) -> list[Finding]:
     if not ctx.deps_changed():
         raise ScannerSkip(T("nenhuma dependência mudou"))
-    req = Path(ctx.root) / "requirements.txt"
-    if ctx.changed is not None and not req.exists():
-        raise ScannerSkip(T("sem requirements.txt para auditar"))
-    cmd = (["pip-audit", "-r", str(req), "-f", "json"] if req.exists()
-           else ["pip-audit", "-f", "json"])
+    # Só audita o que o PROJETO declara. Sem arquivo, o pip-audit sozinho
+    # audita o Python que roda o gate (pip, semgrep...), que não é do projeto.
+    raiz = Path(ctx.root)
+    req = raiz / "requirements.txt"
+    if req.exists():
+        cmd = ["pip-audit", "-r", str(req), "-f", "json"]
+    elif _pyproject_com_dependencias(raiz / "pyproject.toml"):
+        req = raiz / "pyproject.toml"
+        cmd = ["pip-audit", "-f", "json", str(raiz)]
+    else:
+        raise ScannerSkip(T("sem requirements.txt nem pyproject.toml com [project] para auditar"))
     cp = _run(cmd, ctx.timeout)
     findings: list[Finding] = []
     try:
@@ -1880,7 +1932,7 @@ def run_pip_audit(ctx: ScanContext) -> list[Finding]:
     except ScannerError as e:
         if "conflicting dependencies" in (cp.stderr or "") + (cp.stdout or ""):
             raise ScannerError(
-                str(e).replace(str(req), 'requirements.txt')
+                str(e).replace(str(req), req.name)
                 + T(" — o requirements.txt tem versões que não instalam juntas; o pip-audit "
                     "precisa instalar para auditar (o osv-scanner audita sem instalar)")) from None
         raise
@@ -1889,7 +1941,7 @@ def run_pip_audit(ctx: ScanContext) -> list[Finding]:
     for dep in deps:
         name = dep.get("name", "?")
         versao = dep.get("version", "")
-        linha, indireta = _dep_line(str(req), name, cache) if req.exists() else (0, False)
+        linha, indireta = _dep_line(str(req), name, cache)
         for vuln in dep.get("vulns", []) or []:
             vid = vuln.get("id", "vuln")
             versoes = vuln.get("fix_versions", []) or []
@@ -1902,7 +1954,7 @@ def run_pip_audit(ctx: ScanContext) -> list[Finding]:
                 msg += M(" (corrigido em {versoes})", versoes=fixv)
             findings.append(Finding(
                 tool="pip-audit", severity="HIGH", message=msg,
-                file="requirements.txt" if req.exists() else "(ambiente)",
+                file=req.name,
                 line=linha, rule=vid,
                 fix=M("Atualize {pacote} para {versao}.", pacote=name, versao=fixv) if fixv else "",
                 package=name, aliases=[vid, *(vuln.get("aliases") or [])],
@@ -2272,12 +2324,33 @@ def _semgrep_rule_id(check_id: str) -> str:
     return curto if curto in TAINT_RULE_IDS else check_id
 
 
+def _semgrep_linha_comentada(r: dict) -> bool:
+    """A linha que o semgrep apontou é comentário? (extra.lines; se vier vazio ou
+    'requires login', lê a linha do próprio arquivo)."""
+    caminho = str(r.get("path", ""))
+    ext = Path(caminho).suffix.lower()
+    linha = str((r.get("extra") or {}).get("lines") or "")
+    if not linha.strip() or "requires login" in linha:
+        n = (r.get("start") or {}).get("line", 0)
+        try:
+            linhas = Path(caminho).read_text(encoding="utf-8", errors="ignore").splitlines()
+            linha = linhas[n - 1] if 0 < n <= len(linhas) else ""
+        except OSError:
+            return False
+    primeira = linha.splitlines()[0] if linha.strip() else ""
+    return bool(primeira) and _is_comment(primeira, ext)
+
+
 def parse_semgrep_json(data: dict) -> list[Finding]:
     findings: list[Finding] = []
     mapa = {"ERROR": "HIGH", "WARNING": "MEDIUM", "INFO": "LOW"}
     for r in data.get("results", []):
         extra = r.get("extra", {})
         meta = extra.get("metadata") or {}
+        # hash bcrypt é hash de senha, não credencial viva: num comentário é
+        # exemplo/documentação. Segredo de verdade (api key, private key...) não passa aqui.
+        if "bcrypt" in str(r.get("check_id", "")).lower() and _semgrep_linha_comentada(r):
+            continue
         findings.append(Finding(
             tool="semgrep",
             severity=mapa.get(str(extra.get("severity", "INFO")).upper(), "LOW"),
@@ -2917,6 +2990,12 @@ def run_gate(ctx: ScanContext, fail_on: list[str], only: list[str] | None,
                 and not re.search(r"(?i)secret|credential|password|token|private.key", f.rule)
                 and _eh_arquivo_de_teste(f.file)):
             f.message += M(" [arquivo de teste: era {sev}]", sev=f.severity)
+            f.severity = "LOW"
+        elif (ctx.examples_low and f.tool in ("bandit", "semgrep")
+                and f.severity not in ("LOW", "INFO")
+                and not re.search(r"(?i)secret|credential|password|token|private.key", f.rule)
+                and _eh_codigo_de_exemplo(f.file)):
+            f.message += M(" [código de exemplo: era {sev}]", sev=f.severity)
             f.severity = "LOW"
 
     # Arquivos que o .gitignore ignora não vão pro GitHub: não reprovam
@@ -3785,6 +3864,10 @@ group = true
 # Pular arquivos que o .gitignore ignora (backups, .env, dados locais...)
 gitignore = true
 
+# Código em examples/, samples/, demo/, tutorial/ não é o app: os achados
+# de lá só avisam (LOW), como em arquivo de teste. Segredo vazado continua grave.
+exclude_examples = true
+
 # Tempo máximo de cada scanner, em segundos
 timeout = 300
 
@@ -3859,6 +3942,10 @@ group = true
 
 # Skip files ignored by .gitignore (backups, .env, local data...)
 gitignore = true
+
+# Code in examples/, samples/, demo/, tutorial/ is not the app: findings
+# there only warn (LOW), like in test files. Leaked secrets stay severe.
+exclude_examples = true
 
 # Time limit for each scanner, in seconds
 timeout = 300
@@ -4096,7 +4183,7 @@ def _self_test_body() -> int:
             "app.secret_key = 'minha-chave-secreta'\n"
             "CORS(app)\n"
             "supabase = create_client('https://abc.supabase.co', 'eyJhbGciOiJIUzI1NiJ9.eyJyb2xlIjoiYW5vbiJ9.x')\n"
-            "GEMINI = 'AIzaSyA1234567890abcdefghijklmnopqrstuv'\n"
+            "GEMINI = 'AIzaSyA1234567890abcdefghijklmnopqrstuv'\n"  # gate: ignore gcp-api-key (chave falsa de propósito: o teste prova que a regra pega)
             "@app.route('/admin/painel')\n"
             "def painel():\n"
             "    cur.execute(f\"SELECT * FROM u WHERE id = {id}\")\n"
@@ -4450,6 +4537,31 @@ def _self_test_body() -> int:
     assert str(msg) == "segredo exposto: aws (indireta)" and T("PASSOU") == "PASSOU"
     ok("29: idioma: inglês traduz mensagens montadas; português continua o padrão")
 
+    # --- v5.14: menos alarme falso (SG033, examples/, bcrypt comentado) ---- #
+    with tempfile.TemporaryDirectory() as d:
+        t = Path(d)
+        (t / "base.html").write_text(
+            "<script>\n"
+            "a.innerHTML = '<img src=\"{{ url_for('static', filename='x.gif') }}\">';\n"
+            "b.innerHTML =\n  '<p>fixo</p>';\n"
+            "c.innerHTML =\n  dado;\n"
+            "</script>\n", encoding="utf-8")
+        (t / "examples").mkdir()
+        (t / "examples" / "app.py").write_text("import os\nos.system(f'ls {x}')\n", encoding="utf-8")
+        achados = run_custom(ScanContext(root=str(t)))
+        assert [f.line for f in achados if f.rule == "SG033"] == [5], achados
+        assert [f.severity for f in achados if f.rule == "SG016"] == ["LOW"], achados
+        achados = run_custom(ScanContext(root=str(t), examples_low=False))
+        assert [f.severity for f in achados if f.rule == "SG016"] == ["HIGH"], achados
+    bcrypt = "generic.secrets.security.detected-bcrypt-hash.detected-bcrypt-hash"
+    sem = parse_semgrep_json({"results": [
+        {"check_id": bcrypt, "path": "a.js", "start": {"line": 1},
+         "extra": {"severity": "ERROR", "lines": "// $2a$10$abcdefghijklmnopqrstuv"}},
+        {"check_id": bcrypt, "path": "a.js", "start": {"line": 2},
+         "extra": {"severity": "ERROR", "lines": "h = '$2a$10$abcdefghijklmnopqrstuv'"}}]})
+    assert [f.line for f in sem] == [2], sem
+    ok("30: menos alarme falso: SG033 com texto fixo, examples/ só avisa, bcrypt em comentário")
+
     print(f"\n{C.GREEN}Todos os testes passaram.{C.END}")
     return 0
 
@@ -4625,7 +4737,8 @@ _EN: dict[str, str] = {
     "salvo: {arquivo}": "saved: {arquivo}",
     "nenhum arquivo .py mudou": "no .py file changed",
     "nenhuma dependência mudou": "no dependency changed",
-    "sem requirements.txt para auditar": "no requirements.txt to audit",
+    "sem requirements.txt nem pyproject.toml com [project] para auditar":
+        "no requirements.txt or pyproject.toml with [project] to audit",
     "nenhum arquivo de dependências no projeto": "no dependency file in the project",
     "sem saída": "no output",
     "nenhum arquivo mudou": "no file changed",
@@ -4733,6 +4846,10 @@ _EN: dict[str, str] = {
     "não junta o mesmo problema apontado por scanners diferentes":
         "don't merge the same issue reported by different scanners",
     "analisa também os arquivos que o .gitignore ignora": "also scan files ignored by .gitignore",
+    "trata examples/, samples/, demo/ e tutorial/ como código de produção (por padrão os achados "
+    "ali só avisam)":
+        "treat examples/, samples/, demo/ and tutorial/ as production code (by default findings "
+        "there only warn)",
     "arquivo de configuração (padrão: <projeto>/{nome})": "config file (default: <project>/{nome})",
     "não ler o {nome}": "don't read {nome}",
     "cria um {nome} de exemplo na pasta do projeto": "create an example {nome} in the project folder",
@@ -4749,6 +4866,7 @@ _EN: dict[str, str] = {
     "testa a lógica do gate sem precisar dos scanners": "test the gate's logic without the scanners",
     # --- mensagens dos achados (montadas com valores) ------------------------ #
     " [arquivo de teste: era {sev}]": " [test file: was {sev}]",
+    " [código de exemplo: era {sev}]": " [example code: was {sev}]",
     "{pacote} {versao}: {vid} — dependência vulnerável": "{pacote} {versao}: {vid} — vulnerable dependency",
     " (corrigido em {versoes})": " (fixed in {versoes})",
     "Atualize {pacote} para {versao}.": "Upgrade {pacote} to {versao}.",
@@ -5216,6 +5334,9 @@ def main() -> int:
                         help=T("não junta o mesmo problema apontado por scanners diferentes"))
     parser.add_argument("--no-gitignore", action="store_true",
                         help=T("analisa também os arquivos que o .gitignore ignora"))
+    parser.add_argument("--no-exclude-examples", action="store_true",
+                        help=T("trata examples/, samples/, demo/ e tutorial/ como código de "
+                               "produção (por padrão os achados ali só avisam)"))
     parser.add_argument("--config", metavar=arq,
                         help=T("arquivo de configuração (padrão: <projeto>/{nome})", nome=CONFIG_NAME))
     parser.add_argument("--no-config", action="store_true",
@@ -5321,7 +5442,9 @@ def main() -> int:
         log(f"{C.GRAY}[gate] {T('usando configuração: {arquivo}', arquivo=cfg_path)}{C.END}")
 
     taint = not args.no_taint and bool(_cfg_get(cfg, "semgrep_taint", True))
-    ctx = ScanContext(root=str(alvo), excludes=excludes, timeout=timeout, semgrep_taint=taint)
+    exemplos = not args.no_exclude_examples and bool(_cfg_get(cfg, "exclude_examples", True))
+    ctx = ScanContext(root=str(alvo), excludes=excludes, timeout=timeout, semgrep_taint=taint,
+                      examples_low=exemplos)
 
     # --- Supabase ao vivo (só quando pedido) -------------------------------- #
     if args.supabase_live:

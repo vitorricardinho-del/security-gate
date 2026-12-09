@@ -102,7 +102,7 @@ def test_portugues_continua_padrao():
 
 PROJETO_VULNERAVEL = {
     "app.py": ("from flask import Flask, request, render_template_string\n"
-               "app = Flask(__name__)\napp.secret_key = 'abc123segredo'\n\n"
+               "app = Flask(__name__)\napp.secret_key = 'abc123segredo'\n\n"  # gate: ignore generic-api-key (chave falsa de propósito: o teste prova que a regra pega)
                "@app.route('/admin')\ndef admin():\n"
                "    return render_template_string('<h1>' + request.args['x'] + '</h1>')\n\n"
                "@app.route('/login', methods=['POST'])\ndef login():\n"
