@@ -60,7 +60,8 @@ sai com **0**.
   respeita o `.gitignore`, rebaixa achados de teste e de exemplo, ignora
   bibliotecas copiadas.
 - **Baseline** (só problema novo reprova), **`--changed`** (só o que mudou no
-  git) e exceções na própria linha do código.
+  git) e exceções na própria linha do código, com **prazo de validade** e
+  responsável.
 - **Relatórios** no terminal, Markdown, JSON, HTML interativo, **SARIF**
   (VS Code e aba Security do GitHub) e texto pronto para a IA corrigir.
 - **Pronto para CI**: workflow do GitHub Actions em um comando, hook de
@@ -404,6 +405,42 @@ ignore = [
 disable = ["SG006"]   # desliga uma regra própria
 ```
 
+### Exceção com prazo de validade
+
+Exceção "para sempre" vira dívida esquecida. Dê um prazo e um responsável:
+depois da data, a exceção **deixa de valer** e o achado volta a contar (e a
+reprovar, se for grave).
+
+```python
+# gate: ignore SG001 until=2027-03-01 owner=vitor (só roda local até a migração)
+app.run(debug=True)
+```
+
+No `security_gate.toml`, em texto ou em tabela (`reason` é só para registro):
+
+```toml
+[gate]
+ignore = [
+  "SG015:app.py until=2027-03-01 owner=vitor",
+  { rule = "SG002:config.py", until = 2027-06-30, owner = "ana", reason = "chave de teste" },
+]
+```
+
+Na linha de comando, use aspas: `--ignore "SG015:app.py until=2027-03-01"`.
+
+| Situação | O que acontece |
+|---|---|
+| Sem `until` | vale sempre (como antes) |
+| Dentro do prazo | vale normalmente |
+| Vence em até 30 dias | vale, mas o relatório avisa: "Exceções que vencem em até 30 dias" |
+| Venceu | **não vale**: o achado volta com a marca `[exceção vencida em 2027-03-01]` |
+| Data inválida | **não vale** (use `AAAA-MM-DD`): o achado volta com `[exceção com data inválida: ...]` |
+
+As exceções vencidas e as que vencem em breve aparecem no terminal, no
+Markdown, no HTML e no JSON (campo `excecoes_com_validade`), com o local e o
+responsável. `expires=` funciona como sinônimo de `until=`. O `owner` não
+pode ter espaço (use `owner=vitor` ou `owner=time-api`).
+
 ## Projeto que já existe: baseline
 
 Para adotar o gate num projeto com problemas antigos sem travar tudo:
@@ -583,7 +620,7 @@ timeout = 300               # segundos por scanner
 strict = false              # scanner com erro REPROVA
 # baseline = "security_gate_baseline.json"
 
-ignore = []                 # ex: ["SG015:app.py"]
+ignore = []                 # ex: ["SG015:app.py until=2027-03-01 owner=vitor"]
 
 [custom]
 disable = []                # ex: ["SG006"]

@@ -5,6 +5,29 @@ Versões seguem [SemVer](https://semver.org/lang/pt-BR/): `MAIOR.MENOR.CORREÇÃ
 
 ## [Não lançado]
 
+### Adicionado
+- **Exceções com prazo de validade e responsável**:
+  `# gate: ignore SG001 until=2027-03-01 owner=vitor (motivo)`. Depois da data
+  a exceção deixa de valer e o achado volta a contar (e a reprovar), marcado
+  com `[exceção vencida em ...]`. Data inválida também não vale (o gate não
+  aceita uma exceção que não consegue conferir).
+- A lista `ignore` do `security_gate.toml` (e o `--ignore`) aceita o mesmo:
+  `"SG015:app.py until=2027-03-01 owner=vitor"` ou uma tabela
+  `{ rule = "...", until = 2027-03-01, owner = "...", reason = "..." }`.
+- Exceções vencidas, com data inválida ou que vencem em até 30 dias aparecem
+  no terminal, no Markdown, no HTML e no JSON (campo novo
+  `excecoes_com_validade`), com o local e o responsável.
+- `expires=` funciona como sinônimo de `until=`. Sem `until`, tudo continua
+  igual.
+
+### Corrigido
+- `security_gate.toml` salvo com BOM (UTF-8 do Bloco de Notas antigo ou
+  `Set-Content -Encoding utf8` do PowerShell 5) dava "Invalid statement" e a
+  configuração inteira era ignorada. Agora é lido normalmente.
+- `# gate: ignore` na **primeira linha** de um arquivo com BOM não era
+  reconhecido como comentário. Num baseline antigo, achados da linha 1 desses
+  arquivos podem aparecer uma vez como novos: rode `--baseline-create` de novo.
+
 ### Projeto
 - `SECURITY.md`: como reportar vulnerabilidades no próprio gate (em
   particular, pelo GitHub Security Advisories), versões com suporte, prazos,
