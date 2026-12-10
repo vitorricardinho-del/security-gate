@@ -1,6 +1,7 @@
 """Linha de comando de ponta a ponta: exatamente como o usuário roda."""
 
 import json
+from pathlib import Path
 
 import pytest
 
@@ -96,11 +97,30 @@ def test_init_ci(cli, projeto):
     raiz = projeto({"app.py": "x = 1\n"})
     assert cli(raiz, "--init-ci").returncode == 0
     wf = raiz / ".github" / "workflows" / "security-gate.yml"
-    assert wf.exists() and (raiz / "security_gate.py").exists()
+    assert wf.exists()
+    assert not (raiz / "security_gate.py").exists()  # a Action instala o gate: nada a copiar
     yaml = pytest.importorskip("yaml")
-    passos = yaml.safe_load(wf.read_text(encoding="utf-8"))["jobs"]["security-gate"]["steps"]
-    usos = [p.get("uses", "") for p in passos]
-    assert "github/codeql-action/upload-sarif@v4" in usos and "actions/checkout@v7" in usos
+    dados = yaml.safe_load(wf.read_text(encoding="utf-8"))
+    assert dados["permissions"]["security-events"] == "write"
+    usos = [p.get("uses", "") for p in dados["jobs"]["security-gate"]["steps"]]
+    major = sg.__version__.split(".")[0]
+    assert usos == ["actions/checkout@v7", f"vitorricardinho-del/security-gate@v{major}"]
+
+
+def test_action_yml_bate_com_a_cli():
+    """action.yml válido; cada entrada usada; scripts sem ${{ }} colado (script injection)."""
+    yaml = pytest.importorskip("yaml")
+    raiz = Path(sg.__file__).resolve().parent
+    texto = (raiz / "action.yml").read_text(encoding="utf-8")
+    acao = yaml.safe_load(texto)
+    assert acao["runs"]["using"] == "composite"
+    assert set(acao["inputs"]) == {"path", "fail-on", "scanners", "args", "lang", "install-scanners",
+                                   "upload-sarif", "upload-report", "fail", "python-version"}
+    for nome in acao["inputs"]:
+        assert f"inputs.{nome}" in texto, nome
+    for passo in acao["runs"]["steps"]:
+        assert "${{" not in passo.get("run", ""), passo["name"]
+    assert len(acao["description"]) <= 125  # limite do Marketplace
 
 
 def test_changed_fora_de_repositorio(cli, ruim):

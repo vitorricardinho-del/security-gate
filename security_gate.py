@@ -4269,13 +4269,14 @@ WORKFLOW_PATH = Path(".github") / "workflows" / "security-gate.yml"
 
 WORKFLOW_TEMPLATE = """\
 # Security Gate — roda a cada push/pull request no GitHub.
-# Criado por: python security_gate.py --init-ci
+# Criado por: security-gate --init-ci
 #
-# O que faz:
-#   1. instala os scanners
-#   2. roda o security_gate.py
-#   3. publica o relatório (HTML/Markdown) e o SARIF
+# Usa a Action do Security Gate, que faz tudo sozinha:
+#   1. instala o gate e os scanners
+#   2. roda e mostra o resumo na página da execução
+#   3. envia o SARIF para a aba Security e guarda os relatórios
 #   4. falha o check se o gate REPROVAR
+# Opções da Action: https://github.com/vitorricardinho-del/security-gate#github-actions
 #
 # Aba "Security" do GitHub: é grátis em repositório PÚBLICO. Em repositório
 # PRIVADO precisa do GitHub Code Security (pago) — sem ele, o envio do SARIF
@@ -4301,62 +4302,11 @@ jobs:
       - name: Baixar o código
         uses: actions/checkout@v7
 
-      - name: Preparar Python
-        uses: actions/setup-python@v7
-        with:
-          python-version: "3.12"
-
-      - name: Instalar scanners Python
-        run: pip install bandit pip-audit semgrep
-
-      - name: Instalar gitleaks e osv-scanner
-        # o Go já vem instalado na máquina do GitHub
-        run: |
-          go install github.com/zricethezav/gitleaks/v8@latest
-          go install github.com/google/osv-scanner/v2/cmd/osv-scanner@latest
-          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
-
-      - name: Rodar o Security Gate
-        id: gate
-        continue-on-error: true   # deixa publicar os relatórios antes de falhar
-        run: >-
-          python security_gate.py .
-          --exclude
-          --sarif security_gate.sarif
-          --report-html relatorio_seguranca.html
-          --report-md relatorio_seguranca.md
-
-      - name: Resumo na página da execução
-        if: always()
-        run: |
-          if [ -f relatorio_seguranca.md ]; then
-            cat relatorio_seguranca.md >> "$GITHUB_STEP_SUMMARY"
-          fi
-
-      - name: Enviar SARIF para a aba Security
-        if: always() && hashFiles('security_gate.sarif') != ''
-        continue-on-error: true   # repositório privado sem Code Security não quebra
-        uses: github/codeql-action/upload-sarif@v4
-        with:
-          sarif_file: security_gate.sarif
-          category: security-gate
-
-      - name: Guardar relatórios
-        if: always()
-        uses: actions/upload-artifact@v7
-        with:
-          name: relatorio-security-gate
-          path: |
-            relatorio_seguranca.html
-            relatorio_seguranca.md
-            security_gate.sarif
-          if-no-files-found: ignore
-
-      - name: Resultado do gate
-        if: steps.gate.outcome == 'failure'
-        run: |
-          echo "::error::Security Gate REPROVOU — veja o resumo e o relatório desta execução."
-          exit 1
+      - name: Security Gate
+        uses: vitorricardinho-del/security-gate@v{major}
+        # with:
+        #   fail-on: HIGH CRITICAL      # padrão: o do security_gate.toml
+        #   args: --strict              # qualquer opção do security-gate
 """
 
 
@@ -4368,17 +4318,10 @@ def init_ci(target: str) -> int:
         log(f"{C.YELLOW}{T('Já existe:')}{C.END} {destino} {T('(não sobrescrevi).')}")
     else:
         destino.parent.mkdir(parents=True, exist_ok=True)
-        destino.write_text(WORKFLOW_TEMPLATE_EN if _LANG == "en" else WORKFLOW_TEMPLATE,
-                           encoding="utf-8")
+        # usa a Action desta versão principal (ex: @v5): atualizações 5.x chegam sozinhas
+        modelo = WORKFLOW_TEMPLATE_EN if _LANG == "en" else WORKFLOW_TEMPLATE
+        destino.write_text(modelo.replace("{major}", __version__.split(".", 1)[0]), encoding="utf-8")
         criados.append(str(destino))
-    # o workflow roda "python security_gate.py" na raiz do projeto
-    copia = raiz / "security_gate.py"
-    este = Path(__file__).resolve()
-    if not copia.exists():
-        shutil.copy2(este, copia)
-        criados.append(str(copia))
-    elif copia.resolve() != este:
-        log(f"{C.GRAY}{T('security_gate.py já existe no projeto (mantive o que estava).')}{C.END}")
     for c in criados:
         log(f"{C.GREEN}{T('Criado:')}{C.END} {c}")
     if criados:
@@ -4569,13 +4512,14 @@ public_buckets = []
 
 WORKFLOW_TEMPLATE_EN = """\
 # Security Gate — runs on every push/pull request on GitHub.
-# Created by: python security_gate.py --init-ci --lang en
+# Created by: security-gate --init-ci --lang en
 #
-# What it does:
-#   1. installs the scanners
-#   2. runs security_gate.py
-#   3. publishes the report (HTML/Markdown) and the SARIF file
+# Uses the Security Gate Action, which does everything:
+#   1. installs the gate and the scanners
+#   2. runs it and shows the summary on the run page
+#   3. uploads the SARIF to the Security tab and keeps the reports
 #   4. fails the check if the gate FAILS
+# Action options: https://github.com/vitorricardinho-del/security-gate#github-actions
 #
 # GitHub "Security" tab: free on PUBLIC repositories. On PRIVATE repositories
 # it needs GitHub Code Security (paid) — without it, the SARIF upload only
@@ -4601,63 +4545,12 @@ jobs:
       - name: Check out the code
         uses: actions/checkout@v7
 
-      - name: Set up Python
-        uses: actions/setup-python@v7
+      - name: Security Gate
+        uses: vitorricardinho-del/security-gate@v{major}
         with:
-          python-version: "3.12"
-
-      - name: Install Python scanners
-        run: pip install bandit pip-audit semgrep
-
-      - name: Install gitleaks and osv-scanner
-        # Go is already installed on GitHub's runner
-        run: |
-          go install github.com/zricethezav/gitleaks/v8@latest
-          go install github.com/google/osv-scanner/v2/cmd/osv-scanner@latest
-          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
-
-      - name: Run the Security Gate
-        id: gate
-        continue-on-error: true   # lets the reports be published before failing
-        run: >-
-          python security_gate.py .
-          --lang en
-          --exclude
-          --sarif security_gate.sarif
-          --report-html security_report.html
-          --report-md security_report.md
-
-      - name: Summary on the run page
-        if: always()
-        run: |
-          if [ -f security_report.md ]; then
-            cat security_report.md >> "$GITHUB_STEP_SUMMARY"
-          fi
-
-      - name: Upload SARIF to the Security tab
-        if: always() && hashFiles('security_gate.sarif') != ''
-        continue-on-error: true   # private repo without Code Security doesn't break
-        uses: github/codeql-action/upload-sarif@v4
-        with:
-          sarif_file: security_gate.sarif
-          category: security-gate
-
-      - name: Keep the reports
-        if: always()
-        uses: actions/upload-artifact@v7
-        with:
-          name: security-gate-report
-          path: |
-            security_report.html
-            security_report.md
-            security_gate.sarif
-          if-no-files-found: ignore
-
-      - name: Gate result
-        if: steps.gate.outcome == 'failure'
-        run: |
-          echo "::error::Security Gate FAILED — see this run's summary and report."
-          exit 1
+          lang: en
+          # fail-on: HIGH CRITICAL      # default: the one in security_gate.toml
+          # args: --strict              # any security-gate option
 """
 
 
@@ -5029,12 +4922,14 @@ def _self_test_body() -> int:
         proj.mkdir()
         init_ci(str(proj))
         wf = proj / WORKFLOW_PATH
-        assert wf.exists() and (proj / "security_gate.py").exists()
+        assert wf.exists() and not (proj / "security_gate.py").exists()  # a Action instala o gate
+        acao = f"vitorricardinho-del/security-gate@v{__version__.split('.', 1)[0]}"
+        assert acao in wf.read_text(encoding="utf-8")
         try:
             import yaml  # type: ignore
             dados = yaml.safe_load(wf.read_text(encoding="utf-8"))
             passos = dados["jobs"]["security-gate"]["steps"]
-            assert any("upload-sarif@v4" in str(p.get("uses", "")) for p in passos)
+            assert any(p.get("uses") == acao for p in passos)
             validado = "YAML válido"
         except ModuleNotFoundError:
             validado = "YAML não validado (sem PyYAML)"
@@ -5368,8 +5263,6 @@ _EN: dict[str, str] = {
     "Já existe:": "Already exists:",
     "(não sobrescrevi).": "(not overwritten).",
     "Criado:": "Created:",
-    "security_gate.py já existe no projeto (mantive o que estava).":
-        "security_gate.py already exists in the project (kept it as is).",
     "Faça commit desses arquivos e dê push: o GitHub passa a rodar o gate sozinho.":
         "Commit these files and push: GitHub will run the gate on its own.",
     "arquivo de configuração não encontrado: {arquivo}": "config file not found: {arquivo}",

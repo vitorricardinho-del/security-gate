@@ -1,0 +1,113 @@
+# Testa a própria GitHub Action (action.yml) como um projeto de verdade usaria.
+name: action
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  # Rápido: só as regras próprias, sem instalar scanners (Linux e Windows)
+  regras-proprias:
+    name: Action · ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Projetos de exemplo
+        run: |
+          mkdir -p demo-ok demo-ruim
+          printf 'print("oi")\n' > demo-ok/app.py
+          printf 'from flask import Flask\napp = Flask(__name__)\napp.run(debug=True)\n' > demo-ruim/app.py
+
+      - name: Projeto limpo passa
+        id: ok
+        uses: ./
+        with:
+          path: demo-ok
+          scanners: custom
+          install-scanners: "false"
+          upload-sarif: "false"
+          upload-report: "false"
+
+      - name: Projeto com problema reprova
+        id: ruim
+        continue-on-error: true
+        uses: ./
+        with:
+          path: demo-ruim
+          scanners: custom
+          lang: en
+          install-scanners: "false"
+          upload-sarif: "false"
+          upload-report: "false"
+
+      - name: Opção inválida vira "error"
+        id: erro
+        continue-on-error: true
+        uses: ./
+        with:
+          path: demo-ok
+          fail-on: NADA
+          install-scanners: "false"
+          upload-sarif: "false"
+          upload-report: "false"
+
+      - name: Conferir saídas
+        env:
+          OK: ${{ steps.ok.outputs.result }}
+          RUIM: ${{ steps.ruim.outputs.result }}
+          RUIM_STEP: ${{ steps.ruim.outcome }}
+          RUIM_CODE: ${{ steps.ruim.outputs.exit-code }}
+          SARIF: ${{ steps.ruim.outputs.sarif }}
+          MD: ${{ steps.ruim.outputs.report-md }}
+          ERRO: ${{ steps.erro.outputs.result }}
+          ERRO_STEP: ${{ steps.erro.outcome }}
+        run: |
+          set -x
+          test "$OK" = passed
+          test "$RUIM" = failed && test "$RUIM_STEP" = failure && test "$RUIM_CODE" = 1
+          test -s "$SARIF" && grep -q SG001 "$SARIF"
+          grep -q "Findings" "$MD"   # lang: en chegou ao gate
+          test "$ERRO" = error && test "$ERRO_STEP" = failure
+
+  # Completo: instala todos os scanners, envia relatório (só Linux)
+  completo:
+    name: Action · todos os scanners
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Projeto de exemplo
+        run: |
+          mkdir -p demo
+          printf 'import subprocess\nsubprocess.call(input(), shell=True)\n' > demo/app.py
+          printf 'requests==2.19.0\n' > demo/requirements.txt
+
+      - name: Rodar a Action
+        id: gate
+        uses: ./
+        with:
+          path: demo
+          fail: "false"
+          upload-sarif: "false"
+
+      - name: Conferir
+        env:
+          RESULT: ${{ steps.gate.outputs.result }}
+          SARIF: ${{ steps.gate.outputs.sarif }}
+        run: |
+          set -x
+          test "$RESULT" = failed
+          for s in bandit semgrep pip-audit osv-scanner gitleaks; do command -v "$s"; done
+          python -c "import json,sys; r=json.load(open(sys.argv[1]))['runs']; print([x['tool']['driver']['name'] for x in r])" "$SARIF"
