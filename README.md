@@ -64,6 +64,8 @@ sai com **0**.
 - **Baseline** (só problema novo reprova), **`--changed`** (só o que mudou no
   git) e exceções na própria linha do código, com **prazo de validade** e
   responsável.
+- **GitHub Action de uma linha** (`uses: vitorricardinho-del/security-gate@v5`),
+  com resumo na execução e SARIF na aba Security.
 - **Relatórios** no terminal, Markdown, JSON, HTML interativo, **SARIF**
   (VS Code e aba Security do GitHub) e texto pronto para a IA corrigir.
 - **Pronto para CI**: workflow do GitHub Actions em um comando, hook de
@@ -542,23 +544,69 @@ Todos podem ficar fixos no `security_gate.toml` (`report_html = "..."`,
 
 ### GitHub Actions
 
-```bash
-security-gate . --init-ci
+O gate é uma **GitHub Action**: uma linha no workflow do projeto.
+
+```yaml
+# .github/workflows/security-gate.yml
+name: Security Gate
+on: [push, pull_request]
+permissions:
+  contents: read
+  security-events: write   # para enviar o SARIF à aba Security
+jobs:
+  security-gate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: vitorricardinho-del/security-gate@v5
 ```
 
-Cria `.github/workflows/security-gate.yml` e copia o `security_gate.py` para o
-projeto (se ainda não estiver lá). Não sobrescreve nada que já exista. Depois
-é só fazer commit e push. A cada push e pull request o GitHub:
+Ou deixe o gate criar esse arquivo: `security-gate . --init-ci` (não
+sobrescreve nada que já exista). A cada push e pull request a Action:
 
-1. instala bandit, pip-audit, semgrep, gitleaks e osv-scanner;
+1. instala o gate (da mesma versão da tag) e bandit, pip-audit, semgrep,
+   gitleaks e osv-scanner;
 2. roda o gate e mostra o resumo na página da execução;
 3. guarda o relatório HTML/Markdown/SARIF para download;
 4. envia o SARIF para a aba **Security**;
 5. marca o check como ❌ se o gate reprovar.
 
+`@v5` sempre aponta para a última versão 5.x: correções chegam sozinhas, sem
+mudança que quebre. Para travar numa versão exata, use `@v5.18.0`; para o
+máximo de segurança, o hash do commit (`@<sha>  # v5.18.0`).
+
+| Entrada | Padrão | O que faz |
+|---|---|---|
+| `path` | `.` | pasta do projeto |
+| `fail-on` | toml ou `HIGH CRITICAL` | severidades que reprovam (ex: `MEDIUM HIGH CRITICAL`) |
+| `scanners` | todos | só estes (ex: `custom gitleaks`) |
+| `args` | | opções extras do `security-gate` (ex: `--strict --no-taint`) |
+| `lang` | toml ou `pt` | `en` para tudo em inglês |
+| `install-scanners` | `true` | `false` usa só o que já estiver instalado |
+| `upload-sarif` | `true` | envia o SARIF para a aba Security |
+| `upload-report` | `true` | guarda os relatórios como artefato |
+| `fail` | `true` | `false` não falha o step (veja o resultado na saída `result`) |
+| `python-version` | `3.12` | Python usado para rodar o gate |
+
+Saídas: `result` (`passed`, `failed` ou `error`), `exit-code`, `sarif`,
+`report-html` e `report-md`. Exemplo:
+
+```yaml
+      - uses: vitorricardinho-del/security-gate@v5
+        id: gate
+        with:
+          fail-on: MEDIUM HIGH CRITICAL
+          args: --strict
+      - if: always()
+        run: echo "O gate deu ${{ steps.gate.outputs.result }}"
+```
+
 > A aba **Security** é grátis em repositório **público**. Em repositório
 > **privado** ela precisa do GitHub Code Security (pago); sem ele, esse passo
 > só mostra um aviso e todo o resto funciona normal.
+
+Workflows antigos, criados por versões anteriores do `--init-ci` (que rodam
+`python security_gate.py`), continuam funcionando.
 
 ### pre-commit
 

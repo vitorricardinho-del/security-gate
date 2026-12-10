@@ -3,6 +3,29 @@
 Formato baseado em [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/).
 Versões seguem [SemVer](https://semver.org/lang/pt-BR/): `MAIOR.MENOR.CORREÇÃO`.
 
+## [Não lançado]
+
+### Adicionado
+- **GitHub Action**: o gate vira uma linha no workflow do projeto,
+  `uses: vitorricardinho-del/security-gate@v5`. Instala o gate (da mesma
+  versão da tag) e os scanners, mostra o resumo na página da execução, envia o
+  SARIF para a aba Security, guarda os relatórios e falha o check se o gate
+  reprovar. Entradas `path`, `fail-on`, `scanners`, `args`, `lang`,
+  `install-scanners`, `upload-sarif`, `upload-report`, `fail` e
+  `python-version`; saídas `result`, `exit-code`, `sarif`, `report-html` e
+  `report-md`. As entradas chegam ao script por variável de ambiente (sem
+  risco de script injection).
+- A cada Release, o workflow de publicação move a tag principal (ex: `v5`)
+  para a nova versão.
+- Workflow `action` testa a própria Action no Linux e no Windows (projeto
+  limpo passa, projeto com problema reprova, opção inválida vira `error`) e
+  com todos os scanners instalados.
+
+### Mudado
+- `--init-ci` cria um workflow de uma linha que usa a Action e não copia mais
+  o `security_gate.py` para o projeto. Workflows criados antes continuam
+  funcionando.
+
 ## [5.17.0] — 2026-12-09
 
 Dependência vulnerável que está sendo explorada de verdade sobe de gravidade:

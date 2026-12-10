@@ -1,0 +1,183 @@
+# Security Gate como GitHub Action: uma linha no workflow do projeto.
+#
+#   - uses: vitorricardinho-del/security-gate@v5
+#
+# Instala o gate (desta mesma versão) e os scanners, roda, mostra o resumo na
+# página da execução, envia o SARIF para a aba Security e falha o check se o
+# gate REPROVAR. Exemplos e opções no README ("GitHub Actions").
+
+name: Security Gate Scanner
+description: >-
+  SAST, secrets and vulnerable dependencies in one step: custom rules, bandit,
+  semgrep, pip-audit, osv-scanner and gitleaks.
+author: vitorricardinho-del
+branding:
+  icon: shield
+  color: green
+
+inputs:
+  path:
+    description: Pasta do projeto a analisar.
+    default: "."
+  fail-on:
+    description: >-
+      Severidades que reprovam, separadas por espaço (ex: "HIGH CRITICAL").
+      Vazio = security_gate.toml ou o padrão do gate.
+    default: ""
+  scanners:
+    description: >-
+      Só estes scanners, separados por espaço ou vírgula (ex: "custom gitleaks").
+      Vazio = todos os instalados.
+    default: ""
+  args:
+    description: 'Opções extras para o security-gate (ex: "--strict --no-taint").'
+    default: ""
+  lang:
+    description: Idioma das mensagens e relatórios ("pt" ou "en"). Vazio = toml ou português.
+    default: ""
+  install-scanners:
+    description: Instala bandit, semgrep, pip-audit, gitleaks e osv-scanner ("true"/"false").
+    default: "true"
+  upload-sarif:
+    description: Envia o SARIF para a aba Security do GitHub ("true"/"false").
+    default: "true"
+  upload-report:
+    description: Guarda os relatórios (HTML, Markdown, SARIF) como artefato da execução.
+    default: "true"
+  fail:
+    description: Falha o step quando o gate REPROVAR ("true"/"false").
+    default: "true"
+  python-version:
+    description: Versão do Python usada para rodar o gate.
+    default: "3.12"
+
+outputs:
+  result:
+    description: '"passed", "failed" ou "error" (opção inválida, caminho que não existe).'
+    value: ${{ steps.gate.outputs.result }}
+  exit-code:
+    description: Código de saída do gate (0 passou, 1 reprovou, 2 erro).
+    value: ${{ steps.gate.outputs.exit-code }}
+  sarif:
+    description: Caminho do arquivo SARIF.
+    value: ${{ steps.gate.outputs.sarif }}
+  report-html:
+    description: Caminho do relatório HTML.
+    value: ${{ steps.gate.outputs.report-html }}
+  report-md:
+    description: Caminho do relatório Markdown.
+    value: ${{ steps.gate.outputs.report-md }}
+
+runs:
+  using: composite
+  steps:
+    - name: Preparar Python
+      uses: actions/setup-python@v7
+      with:
+        python-version: ${{ inputs.python-version }}
+
+    - name: Instalar o Security Gate
+      shell: bash
+      # instala o código DESTA versão da Action (a tag usada no "uses:")
+      run: python -m pip install --disable-pip-version-check -q "$GITHUB_ACTION_PATH"
+
+    - name: Instalar scanners Python
+      if: inputs.install-scanners == 'true'
+      shell: bash
+      run: python -m pip install --disable-pip-version-check -q bandit pip-audit semgrep
+
+    - name: Instalar gitleaks e osv-scanner
+      if: inputs.install-scanners == 'true'
+      shell: bash
+      # o Go já vem instalado nas máquinas do GitHub
+      run: |
+        go install github.com/zricethezav/gitleaks/v8@latest
+        go install github.com/google/osv-scanner/v2/cmd/osv-scanner@latest
+        echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+
+    - name: Rodar o Security Gate
+      id: gate
+      shell: bash
+      # As entradas chegam por variável de ambiente, nunca coladas no script:
+      # assim um valor estranho não vira comando (script injection).
+      env:
+        SG_PATH: ${{ inputs.path }}
+        SG_FAIL_ON: ${{ inputs.fail-on }}
+        SG_SCANNERS: ${{ inputs.scanners }}
+        SG_ARGS: ${{ inputs.args }}
+        SG_LANG: ${{ inputs.lang }}
+      run: |
+        saida="$RUNNER_TEMP/security-gate"
+        mkdir -p "$saida"
+        cmd=(security-gate "$SG_PATH" --exclude
+             --sarif "$saida/security_gate.sarif"
+             --report-html "$saida/security_gate_report.html"
+             --report-md "$saida/security_gate_report.md")
+        # "read -ra" separa por espaço sem expandir * nem $(...)
+        read -ra severidades <<< "$SG_FAIL_ON"
+        read -ra scanners <<< "$SG_SCANNERS"
+        read -ra extras <<< "$SG_ARGS"
+        if [ ${#severidades[@]} -gt 0 ]; then cmd+=(--fail-on "${severidades[@]}"); fi
+        if [ ${#scanners[@]} -gt 0 ]; then cmd+=(--only "${scanners[@]}"); fi
+        if [ -n "$SG_LANG" ]; then cmd+=(--lang "$SG_LANG"); fi
+        if [ ${#extras[@]} -gt 0 ]; then cmd+=("${extras[@]}"); fi
+        echo "security-gate ${cmd[*]:1}"
+
+        set +e
+        "${cmd[@]}"
+        codigo=$?
+        set -e
+        case "$codigo" in
+          0) resultado=passed ;;
+          1) resultado=failed ;;
+          *) resultado=error ;;
+        esac
+        {
+          echo "result=$resultado"
+          echo "exit-code=$codigo"
+          echo "sarif=$saida/security_gate.sarif"
+          echo "report-html=$saida/security_gate_report.html"
+          echo "report-md=$saida/security_gate_report.md"
+        } >> "$GITHUB_OUTPUT"
+
+    - name: Resumo na página da execução
+      if: always()
+      shell: bash
+      env:
+        SG_MD: ${{ steps.gate.outputs.report-md }}
+      run: |
+        if [ -n "$SG_MD" ] && [ -f "$SG_MD" ]; then
+          cat "$SG_MD" >> "$GITHUB_STEP_SUMMARY"
+        fi
+
+    - name: Enviar SARIF para a aba Security
+      if: always() && inputs.upload-sarif == 'true' && steps.gate.outputs.result != 'error'
+      # repositório privado sem GitHub Code Security: só avisa, não quebra
+      continue-on-error: true
+      uses: github/codeql-action/upload-sarif@v4
+      with:
+        sarif_file: ${{ steps.gate.outputs.sarif }}
+        category: security-gate
+
+    - name: Guardar relatórios
+      if: always() && inputs.upload-report == 'true'
+      uses: actions/upload-artifact@v7
+      with:
+        name: security-gate-report-${{ github.job }}
+        path: ${{ runner.temp }}/security-gate/
+        if-no-files-found: ignore
+        overwrite: true
+
+    - name: Resultado do gate
+      if: inputs.fail == 'true' && steps.gate.outputs.result != 'passed'
+      shell: bash
+      env:
+        SG_RESULT: ${{ steps.gate.outputs.result }}
+        SG_CODE: ${{ steps.gate.outputs.exit-code }}
+      run: |
+        if [ "$SG_RESULT" = "failed" ]; then
+          echo "::error::Security Gate REPROVOU — veja o resumo e o relatório desta execução."
+        else
+          echo "::error::Security Gate não conseguiu rodar (código $SG_CODE) — veja o log do passo 'Rodar o Security Gate'."
+        fi
+        exit 1
