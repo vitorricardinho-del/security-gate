@@ -3,7 +3,10 @@
 Formato baseado em [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/).
 Versões seguem [SemVer](https://semver.org/lang/pt-BR/): `MAIOR.MENOR.CORREÇÃO`.
 
-## [Não lançado]
+## [5.18.0] — 2026-12-10
+
+O gate vira uma GitHub Action de uma linha:
+`uses: vitorricardinho-del/security-gate@v5`.
 
 ### Adicionado
 - **GitHub Action**: o gate vira uma linha no workflow do projeto,
