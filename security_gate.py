@@ -235,6 +235,16 @@ class Finding:
     indirect: bool = False  # dependência que vem de outro pacote
     cwe: str = ""      # classificação CWE (ex: CWE-89)
     owasp: str = ""    # categoria do OWASP Top 10 2021 (ex: A03:2021)
+    # exploração real (só dependências): CISA KEV e EPSS
+    kev: bool = False                    # está no catálogo de vulnerabilidades exploradas da CISA
+    epss: float | None = None            # chance de exploração nos próximos 30 dias (0 a 1)
+    epss_percentile: float | None = None
+    epss_high: bool = False              # EPSS no limiar ou acima (epss_threshold)
+    original_severity: str = ""          # gravidade antes de subir por KEV/EPSS
+
+    def exploited(self) -> bool:
+        """Merece o alerta ⚠: explorada de verdade ou com EPSS alto."""
+        return self.kev or self.epss_high
 
     def sev_rank(self) -> int:
         return SEVERITY_ORDER.get(self.severity.upper(), 0)
@@ -258,6 +268,8 @@ class ScanContext:
     supabase_key: str = ""              # chave anon/publishable (pública)
     supabase_public: set[str] = field(default_factory=set)  # tabelas/buckets públicos de propósito
     examples_low: bool = True           # examples/, demo/, tutorial/... só avisam (LOW)
+    exploit_intel: bool = False         # consulta CISA KEV e EPSS para as dependências (a CLI liga)
+    epss_threshold: float = 0.1         # EPSS a partir do qual a dependência sobe para HIGH
 
     def changed_abs(self, exts: set[str] | None = None) -> list[str]:
         """Arquivos alterados (caminho completo), filtrando por extensão."""
@@ -2138,6 +2150,194 @@ def run_osv(ctx: ScanContext) -> list[Finding]:
     raise ScannerError(_erro_curto(ultimo)) if ultimo else ScannerError(T("sem saída"))
 
 
+# --------------------------------------------------------------------------- #
+# Exploração real: CISA KEV e EPSS (só para dependências vulneráveis)
+# --------------------------------------------------------------------------- #
+KEV_URL = "https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json"
+EPSS_URL = "https://api.first.org/data/v1/epss"
+EPSS_LIMIAR_PADRAO = 0.1   # 10% de chance de exploração em 30 dias já é o topo da lista
+INTEL_TIMEOUT = 15
+INTEL_CACHE_HORAS = 24
+_INTEL_LOTE = 50           # CVEs por consulta ao EPSS
+_RE_CVE = re.compile(r"CVE-\d{4}-\d{4,}")
+
+
+def _cache_dir() -> Path:
+    if os.environ.get("SECURITY_GATE_CACHE"):
+        return Path(os.environ["SECURITY_GATE_CACHE"])
+    if os.name == "nt" and os.environ.get("LOCALAPPDATA"):
+        return Path(os.environ["LOCALAPPDATA"]) / "security-gate"
+    base = os.environ.get("XDG_CACHE_HOME") or str(Path.home() / ".cache")
+    return Path(base) / "security-gate"
+
+
+def _baixar_json(url: str):
+    import urllib.request
+    req = urllib.request.Request(url, headers={"Accept": "application/json",
+                                               "User-Agent": f"security-gate/{__version__}"})
+    with urllib.request.urlopen(req, timeout=INTEL_TIMEOUT) as r:  # noqa: S310 — URL fixa, https
+        return json.loads(r.read().decode("utf-8"))
+
+
+def _agora() -> datetime:
+    return datetime.now()
+
+
+def _ler_cache_intel() -> dict:
+    try:
+        dados = json.loads((_cache_dir() / "exploracao.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return dados if isinstance(dados, dict) else {}
+
+
+def _gravar_cache_intel(dados: dict) -> None:
+    try:
+        pasta = _cache_dir()
+        pasta.mkdir(parents=True, exist_ok=True)
+        tmp = pasta / "exploracao.json.tmp"
+        tmp.write_text(json.dumps(dados), encoding="utf-8")
+        tmp.replace(pasta / "exploracao.json")
+    except OSError:
+        pass  # sem cache: na próxima vez baixa de novo
+
+
+def _fresco(quando, agora: datetime) -> bool:
+    try:
+        idade = (agora - datetime.fromisoformat(str(quando))).total_seconds()
+    except (TypeError, ValueError):
+        return False
+    return 0 <= idade < INTEL_CACHE_HORAS * 3600
+
+
+def _erro_rede(e: Exception) -> str:
+    return (str(getattr(e, "reason", "")) or str(e) or type(e).__name__)[:120]
+
+
+def buscar_kev(cache: dict, agora: datetime, avisos: list) -> set[str]:
+    """CVEs do catálogo KEV da CISA (baixado no máximo 1x por dia)."""
+    kev = cache.get("kev") if isinstance(cache.get("kev"), dict) else {}
+    guardadas = [c for c in kev.get("cves") or [] if isinstance(c, str)]
+    if guardadas and _fresco(kev.get("em"), agora):
+        return set(guardadas)
+    try:
+        dados = _baixar_json(KEV_URL)
+        cves = sorted({str(v.get("cveID", "")).strip().upper()
+                       for v in dados.get("vulnerabilities", []) or [] if isinstance(v, dict)}
+                      - {""})
+        if not cves:
+            raise ValueError(T("lista vazia"))
+    except Exception as e:  # noqa: BLE001 — sem rede ou resposta estranha: o gate segue
+        if guardadas:
+            avisos.append(T("CISA KEV indisponível ({erro}); usando a cópia de {data}",
+                            erro=_erro_rede(e), data=str(kev.get("em", ""))[:10]))
+        else:
+            avisos.append(T("CISA KEV indisponível ({erro})", erro=_erro_rede(e)))
+        return set(guardadas)
+    cache["kev"] = {"em": agora.isoformat(timespec="seconds"), "cves": cves}
+    return set(cves)
+
+
+def buscar_epss(cves: list[str], cache: dict, agora: datetime,
+                avisos: list) -> dict[str, tuple[float, float]]:
+    """{CVE: (epss, percentil)} pela API do FIRST, com cache de 1 dia por CVE."""
+    guardado = cache.get("epss") if isinstance(cache.get("epss"), dict) else {}
+    cache["epss"] = guardado
+    saida: dict[str, tuple[float, float]] = {}
+
+    def _usa(c: str) -> None:
+        g = guardado.get(c)
+        if isinstance(g, dict):
+            with contextlib.suppress(KeyError, TypeError, ValueError):
+                saida[c] = (float(g["epss"]), float(g["pct"]))
+
+    faltam = []
+    for c in cves:
+        g = guardado.get(c)
+        if isinstance(g, dict) and _fresco(g.get("em"), agora):
+            _usa(c)
+        else:
+            faltam.append(c)
+    em = agora.isoformat(timespec="seconds")
+    for i in range(0, len(faltam), _INTEL_LOTE):
+        lote = [c for c in faltam[i:i + _INTEL_LOTE] if _RE_CVE.fullmatch(c)]
+        if not lote:
+            continue
+        try:
+            dados = _baixar_json(f"{EPSS_URL}?cve={','.join(lote)}")
+            itens = dados.get("data", []) or []
+        except Exception as e:  # noqa: BLE001 — sem rede: usa o que tiver guardado
+            avisos.append(T("EPSS indisponível ({erro})", erro=_erro_rede(e)))
+            for c in faltam[i:]:
+                _usa(c)
+            break
+        for item in itens:
+            if not isinstance(item, dict):
+                continue
+            c = str(item.get("cve", "")).upper()
+            try:
+                nota, pct = float(item["epss"]), float(item["percentile"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            guardado[c] = {"epss": nota, "pct": pct, "em": em}
+            saida[c] = (nota, pct)
+    return saida
+
+
+def cves_do_achado(f: Finding) -> list[str]:
+    return sorted({a.upper() for a in [f.rule, *f.aliases]
+                   if _RE_CVE.fullmatch(str(a).upper())})
+
+
+def aplicar_exploracao(achados: list[Finding], limiar: float, avisos: list) -> tuple[int, int]:
+    """
+    Marca as dependências exploradas de verdade e sobe a gravidade:
+    na lista KEV da CISA -> CRITICAL; EPSS >= limiar -> pelo menos HIGH.
+    Nunca rebaixa. Retorna (quantas na KEV, quantas com EPSS alto).
+    """
+    deps = [f for f in achados if f.package and cves_do_achado(f)]
+    if not deps:
+        return 0, 0
+    agora, cache = _agora(), _ler_cache_intel()
+    kev = buscar_kev(cache, agora, avisos)
+    epss = buscar_epss(sorted({c for f in deps for c in cves_do_achado(f)}), cache, agora, avisos)
+    _gravar_cache_intel(cache)
+    n_kev = n_epss = 0
+    for f in deps:
+        meus = cves_do_achado(f)
+        f.kev = any(c in kev for c in meus)
+        notas = [epss[c] for c in meus if c in epss]
+        if notas:
+            f.epss, f.epss_percentile = max(notas)
+        alta = f.epss_high = f.epss is not None and f.epss >= limiar
+        n_kev += f.kev
+        n_epss += alta
+        alvo = "CRITICAL" if f.kev else ("HIGH" if alta else "")
+        if alvo and SEVERITY_ORDER[alvo] > SEVERITY_ORDER.get(f.severity.upper(), 0):
+            f.original_severity = f.severity
+            f.severity = alvo
+    return n_kev, n_epss
+
+
+def _pct(x: float) -> str:
+    v = round(x * 100, 1)
+    if v >= 100 and x < 1:
+        v = 99.9  # 0.9997 não é "100%" de chance
+    return f"{v:.1f}".rstrip("0").rstrip(".")
+
+
+def exploracao_texto(f: Finding) -> str:
+    """'explorada ativamente (CISA KEV) · EPSS 94% · era HIGH' (partes que existirem)."""
+    partes = []
+    if f.kev:
+        partes.append(T("explorada ativamente (CISA KEV)"))
+    if f.epss is not None:
+        partes.append(T("EPSS {p}% de chance de exploração em 30 dias", p=_pct(f.epss)))
+    if f.original_severity:
+        partes.append(T("era {sev}", sev=f.original_severity))
+    return " · ".join(partes)
+
+
 def run_gitleaks(ctx: ScanContext) -> list[Finding]:
     with tempfile.NamedTemporaryFile(suffix=".json", delete=False) as tf:
         report = tf.name
@@ -2892,6 +3092,7 @@ class GateResult:
     inline_ignored: int = 0       # removidos por "# gate: ignore" no código
     # exceções com validade que pedem atenção: vencidas, com data inválida ou vencendo
     excecoes_avisos: list = field(default_factory=list)
+    exploracao: dict = field(default_factory=dict)  # KEV/EPSS: consultado, quantos, avisos
     gitignored_count: int = 0     # em arquivos que o .gitignore ignora
     baseline_count: int = 0       # já existiam (baseline)
     baseline_resolved: int = 0    # estavam no baseline e sumiram
@@ -2990,6 +3191,14 @@ def _merge(membros: list[Finding]) -> Finding:
         principal.cwe = next((m.cwe for m in outros if m.cwe), "")
     if not principal.owasp:
         principal.owasp = next((m.owasp for m in outros if m.owasp), "")
+    principal.kev = any(m.kev for m in membros)
+    principal.epss_high = any(m.epss_high for m in membros)
+    notas = [(m.epss, m.epss_percentile) for m in membros if m.epss is not None]
+    if notas:
+        principal.epss, principal.epss_percentile = max(notas)
+    if not principal.original_severity:
+        principal.original_severity = next((m.original_severity for m in outros
+                                            if m.original_severity), "")
     return principal
 
 
@@ -3254,6 +3463,20 @@ def run_gate(ctx: ScanContext, fail_on: list[str], only: list[str] | None,
         # no modo --changed, nem tudo foi analisado; "resolvidos" não faz sentido
         result.baseline_resolved = resolvidos if ctx.changed is None else 0
 
+    # Dependência explorada de verdade (CISA KEV) ou com EPSS alto sobe de gravidade.
+    # Depois do baseline e das exceções: só consulta o que ainda vai aparecer.
+    if ctx.exploit_intel:
+        avisos: list[str] = []
+        n_kev, n_epss = aplicar_exploracao(achados, ctx.epss_threshold, avisos)
+        result.exploracao = {"consultado": True, "kev": n_kev, "epss_alto": n_epss,
+                             "epss_limiar": ctx.epss_threshold, "avisos": avisos}
+        if n_kev or n_epss:
+            log(f"{C.GRAY}[gate] " + T("exploração real: {k} na lista KEV da CISA, {e} com EPSS "
+                                       ">= {lim}%", k=n_kev, e=n_epss,
+                                       lim=_pct(ctx.epss_threshold)) + C.END)
+        for a in avisos:
+            log(f"{C.YELLOW}[gate] {a}{C.END}")
+
     # agrupa só no fim: baseline e exceções continuam valendo por scanner
     if group:
         achados = group_findings(achados)
@@ -3350,6 +3573,8 @@ def print_report(result: GateResult, fail_on: list[str]) -> None:
                                   d=VENCE_EM_BREVE_DIAS, n=len(vencendo)) + C.END)
             for a in vencendo:
                 print(f"{C.GRAY}  • {_texto_aviso_excecao(a)}{C.END}")
+        for a in result.exploracao.get("avisos", []):
+            print(f"{C.YELLOW}" + T("aviso:") + f" {a}{C.END}")
         politica = T("reprova se houver {sevs}", sevs=", ".join(fail_on))
         if result.strict:
             politica += T(" — modo estrito (scanner com erro também reprova)")
@@ -3360,9 +3585,12 @@ def print_report(result: GateResult, fail_on: list[str]) -> None:
             cor = C.RED if f.sev_rank() >= SEVERITY_ORDER["HIGH"] else C.YELLOW
             regra = f" [{f.rule}]" if f.rule else ""
             print(f"  {cor}[{f.severity:<8}]{C.END} ({f.tool}){regra} {f.message}")
-            onde = "  ·  ".join(x for x in (f.location(), classificacao_texto(f)) if x)
+            epss_baixo = f"EPSS {_pct(f.epss)}%" if f.epss is not None and not f.exploited() else ""
+            onde = "  ·  ".join(x for x in (f.location(), classificacao_texto(f), epss_baixo) if x)
             if onde:
                 print(f"             {C.GRAY}{onde}{C.END}")
+            if f.exploited():
+                print(f"             {C.RED if f.kev else C.YELLOW}⚠ {exploracao_texto(f)}{C.END}")
             if f.also:
                 print(f"             {C.GRAY}" + T("também apontado por: {lista}",
                                                    lista=also_text(f)) + C.END)
@@ -3409,8 +3637,13 @@ def dependency_summary(findings: list[Finding]) -> list[dict]:
             continue
         p = pacotes.setdefault(_pkg_key(f.package), {
             "pacote": f.package, "versao": "", "falhas": 0, "pior": "INFO",
-            "atualizar_para": "", "indireta": f.indirect, "arquivo": f.file})
+            "atualizar_para": "", "indireta": f.indirect, "arquivo": f.file,
+            "explorada_kev": False, "epss_max": None, "epss_alto": False})
         p["falhas"] += 1
+        p["explorada_kev"] = p["explorada_kev"] or f.kev
+        p["epss_alto"] = p["epss_alto"] or f.epss_high
+        if f.epss is not None and (p["epss_max"] is None or f.epss > p["epss_max"]):
+            p["epss_max"] = f.epss
         versao = re.match(r"\S+ (\S+)", f.message)
         if versao and not p["versao"]:
             p["versao"] = versao.group(1).rstrip(":")
@@ -3430,6 +3663,10 @@ def _resumo_dep_texto(p: dict) -> str:
         txt += T(" → atualize para {versao} ou mais nova", versao=p["atualizar_para"])
     if p["indireta"]:
         txt += T(" (indireta)")
+    if p.get("explorada_kev"):
+        txt += " — " + T("explorada ativamente (CISA KEV)")
+    elif p.get("epss_alto") and p.get("epss_max") is not None:
+        txt += " — " + T("EPSS {p}% de chance de exploração em 30 dias", p=_pct(p["epss_max"]))
     return txt
 
 
@@ -3454,6 +3691,7 @@ def to_dict(result: GateResult) -> dict:
         "ignorados_pelo_gitignore": result.gitignored_count,
         "ignorados_por_excecao": result.ignored_count,
         "excecoes_com_validade": result.excecoes_avisos,
+        "exploracao_real": result.exploracao or {"consultado": False},
         "tempo_por_scanner_s": result.timings,
         "tempo_total_s": result.total_seconds,
         "contagem": count_by_severity(result.findings),
@@ -3516,6 +3754,10 @@ def to_markdown(result: GateResult) -> str:
             fix = (f.fix or "-").replace("|", "\\|")
             if f.also:
                 msg += (" _(" + T("também: {lista}", lista=also_text(f)) + ")_").replace("|", "\\|")
+            if f.exploited():
+                msg += f" **⚠ {exploracao_texto(f)}**".replace("|", "\\|")
+            elif f.epss is not None:
+                msg += f" _(EPSS {_pct(f.epss)}%)_"
             regra = f.rule or "-"
             classe = " · ".join(x for x in (f.cwe, f.owasp) if x)
             if classe:
@@ -3576,6 +3818,8 @@ def to_ai_prompt(result: GateResult, rerun_cmd: str = "") -> str:
             regra += f" [{f.cwe}]"
         local = T(" em {local}", local=f.location()) if f.location() else ""
         linhas.append(f"{i}. [{f.severity}] ({f.tool}){regra}{local}: {f.message}")
+        if f.exploited():
+            linhas.append(f"   ⚠ {exploracao_texto(f)}")
         if f.also:
             linhas.append("   " + T("(mesmo problema, também apontado por: {lista})",
                                     lista=also_text(f)))
@@ -3674,7 +3918,12 @@ def to_sarif(result: GateResult) -> dict:
                 "ruleIndex": list(regras).index(rid),
                 "level": SARIF_LEVEL.get(f.severity, "warning"),
                 "message": {"text": texto},
-                "properties": {"severity": f.severity},
+                "properties": {"severity": f.severity,
+                               **({"cisaKev": True} if f.kev else {}),
+                               **({"epss": f.epss, "epssPercentile": f.epss_percentile}
+                                  if f.epss is not None else {}),
+                               **({"originalSeverity": f.original_severity}
+                                  if f.original_severity else {})},
                 "partialFingerprints": {"securityGate/v1": fingerprint(f, cache)},
             }
             if f.file and not f.file.startswith("("):
@@ -3928,11 +4177,20 @@ def to_html(result: GateResult) -> str:
         if f.owasp:
             regra += (f'<span class="tag" title="{e("OWASP Top 10 " + OWASP_2021.get(f.owasp, ""))}">'
                       f'OWASP {e(f.owasp)}</span>')
+        if f.kev:
+            regra += f'<span class="tag">{e(T("explorada (CISA KEV)"))}</span>'
+        if f.epss is not None:
+            regra += f'<span class="tag">EPSS {e(_pct(f.epss))}%</span>'
         loc = f'<div class="loc">{e(f.location())}</div>' if f.location() else ""
         fix = f'<div class="fix">↳ {e(f.fix)}</div>' if f.fix else ""
         if f.also:
             fix = (f'<div class="loc">{e(T("também apontado por: {lista}", lista=also_text(f)))}'
                    f'</div>' + fix)
+        if exploracao_texto(f):
+            busca += " " + exploracao_texto(f).lower()
+        if f.exploited():
+            busca += " kev epss explorada exploited"
+            fix = f'<div class="loc">⚠ {e(exploracao_texto(f))}</div>' + fix
         itens.append(
             f'<div class="f" data-sev="{e(f.severity)}" data-tool="{e(f.tool)}" '
             f'data-busca="{e(busca)}">'
@@ -4178,6 +4436,12 @@ timeout = 300
 # (dado da requisição chegando em SQL, shell, arquivo, URL...)
 semgrep_taint = true
 
+# Dependência vulnerável que está sendo explorada de verdade sobe de gravidade:
+# na lista KEV da CISA vira CRITICAL; EPSS (chance de exploração em 30 dias)
+# a partir de epss_threshold vira pelo menos HIGH. Consulta a internet (cache de 1 dia).
+exploit_intel = true
+epss_threshold = 0.1
+
 # Quantos scanners rodam ao mesmo tempo (1 = um por vez). Padrão: todos juntos.
 # jobs = 4
 
@@ -4260,6 +4524,12 @@ timeout = 300
 # semgrep also runs the gate's data-flow rules
 # (request data reaching SQL, shell, files, URLs...)
 semgrep_taint = true
+
+# A vulnerable dependency that is being exploited in the wild goes up in severity:
+# on the CISA KEV list it becomes CRITICAL; an EPSS (chance of exploitation in
+# 30 days) of epss_threshold or more makes it at least HIGH. Uses the internet (1-day cache).
+exploit_intel = true
+epss_threshold = 0.1
 
 # How many scanners run at the same time (1 = one at a time). Default: all together.
 # jobs = 4
@@ -5109,6 +5379,23 @@ _EN: dict[str, str] = {
     "Regras próprias (scanner custom):": "Built-in rules (custom scanner):",
     "CWE: cwe.mitre.org · OWASP: Top 10 2021 (owasp.org/Top10)":
         "CWE: cwe.mitre.org · OWASP: Top 10 2021 (owasp.org/Top10)",
+    # exploração real (CISA KEV / EPSS)
+    "lista vazia": "empty list",
+    "CISA KEV indisponível ({erro}); usando a cópia de {data}":
+        "CISA KEV unavailable ({erro}); using the copy from {data}",
+    "CISA KEV indisponível ({erro})": "CISA KEV unavailable ({erro})",
+    "EPSS indisponível ({erro})": "EPSS unavailable ({erro})",
+    "explorada ativamente (CISA KEV)": "actively exploited (CISA KEV)",
+    "explorada (CISA KEV)": "exploited (CISA KEV)",
+    "EPSS {p}% de chance de exploração em 30 dias": "EPSS {p}% chance of exploitation in 30 days",
+    "era {sev}": "was {sev}",
+    "exploração real: {k} na lista KEV da CISA, {e} com EPSS >= {lim}%":
+        "real-world exploitation: {k} on the CISA KEV list, {e} with EPSS >= {lim}%",
+    "não consulta CISA KEV nem EPSS para as dependências vulneráveis":
+        "do not look up CISA KEV or EPSS for vulnerable dependencies",
+    "EPSS (0 a 1) a partir do qual a dependência sobe para HIGH (padrão: {p})":
+        "EPSS (0 to 1) from which a dependency goes up to HIGH (default: {p})",
+    "epss_threshold precisa ser um número de 0 a 1.": "epss_threshold must be a number from 0 to 1.",
     "Regras de fluxo de dado (rodam dentro do semgrep):": "Data-flow rules (run inside semgrep):",
     "Desligar todas: --no-taint ou semgrep_taint = false no security_gate.toml":
         "Turn them all off: --no-taint or semgrep_taint = false in security_gate.toml",
@@ -5685,6 +5972,11 @@ def main() -> int:
                         help=T("chave anon/publishable (padrão: SUPABASE_ANON_KEY do ambiente ou do .env)"))
     parser.add_argument("--no-taint", action="store_true",
                         help=T("o semgrep não roda as regras de fluxo de dado do gate"))
+    parser.add_argument("--no-exploit-intel", action="store_true",
+                        help=T("não consulta CISA KEV nem EPSS para as dependências vulneráveis"))
+    parser.add_argument("--epss-threshold", type=float, default=None, metavar="N",
+                        help=T("EPSS (0 a 1) a partir do qual a dependência sobe para HIGH "
+                               "(padrão: {p})", p=EPSS_LIMIAR_PADRAO))
     parser.add_argument("--export-semgrep-rules", metavar=arq,
                         help=T("salva as regras de fluxo de dado num .yaml (para usar no semgrep direto)"))
     parser.add_argument("--list-rules", action="store_true",
@@ -5776,8 +6068,19 @@ def main() -> int:
 
     taint = not args.no_taint and bool(_cfg_get(cfg, "semgrep_taint", True))
     exemplos = not args.no_exclude_examples and bool(_cfg_get(cfg, "exclude_examples", True))
+    limiar = (args.epss_threshold if args.epss_threshold is not None
+              else _cfg_get(cfg, "epss_threshold", EPSS_LIMIAR_PADRAO))
+    try:
+        limiar = float(limiar)
+    except (TypeError, ValueError):
+        limiar = -1.0
+    if not 0 <= limiar <= 1:
+        print(f"{C.RED}{T('erro:')}{C.END} " + T("epss_threshold precisa ser um número de 0 a 1."))
+        return 2
     ctx = ScanContext(root=str(alvo), excludes=excludes, timeout=timeout, semgrep_taint=taint,
-                      examples_low=exemplos)
+                      examples_low=exemplos, epss_threshold=limiar,
+                      exploit_intel=(not args.no_exploit_intel
+                                     and bool(_cfg_get(cfg, "exploit_intel", True))))
 
     # --- Supabase ao vivo (só quando pedido) -------------------------------- #
     if args.supabase_live:

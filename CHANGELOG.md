@@ -3,6 +3,29 @@
 Formato baseado em [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/).
 Versões seguem [SemVer](https://semver.org/lang/pt-BR/): `MAIOR.MENOR.CORREÇÃO`.
 
+## [Não lançado]
+
+### Adicionado
+- **Prioridade pela exploração real nas dependências (CISA KEV e EPSS).** Para
+  cada dependência vulnerável com CVE, o gate consulta o catálogo KEV da CISA
+  (CVE explorada de verdade → **CRITICAL**) e o EPSS do FIRST (chance de
+  exploração em 30 dias ≥ `epss_threshold`, padrão 10% → pelo menos **HIGH**).
+  Nunca rebaixa; a gravidade original fica registrada.
+- Aparece no terminal (linha ⚠ com KEV, EPSS e "era MEDIUM"), no resumo de
+  dependências, no Markdown, no HTML (etiquetas e busca), no texto para a IA,
+  no JSON (`kev`, `epss`, `epss_percentile`, `original_severity` em cada
+  achado e o bloco `exploracao_real`) e no SARIF (`cisaKev`, `epss`,
+  `originalSeverity`).
+- Opções `--no-exploit-intel`, `--epss-threshold N` e, no toml,
+  `exploit_intel` e `epss_threshold`.
+- Cache de 1 dia na pasta de cache do usuário (`SECURITY_GATE_CACHE` muda o
+  local). Sem internet, usa a última cópia ou segue sem a informação, com
+  aviso. Só consulta quando há dependência vulnerável com CVE.
+
+### Notas
+- Baseline e exceções continuam valendo: a mensagem do achado não muda, então
+  o fingerprint do baseline é o mesmo.
+
 ## [5.16.0] — 2026-12-09
 
 Todo achado agora traz CWE e categoria do OWASP Top 10 2021. O resultado

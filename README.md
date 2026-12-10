@@ -54,6 +54,8 @@ sai com **0**.
   correção e classificada por **CWE** e **OWASP Top 10**.
 - **17 regras de fluxo de dado (taint)** no semgrep: seguem o dado da
   requisição até SQL, shell, arquivo, URL, template...
+- **Dependências priorizadas pela exploração real**: CVE no catálogo **KEV** da
+  CISA vira CRITICAL e **EPSS** alto vira HIGH.
 - **RLS do Supabase** nas migrações `.sql` e **ao vivo**, testando o banco como
   um visitante (só leitura).
 - **Pouco ruído**: junta o mesmo problema apontado por vários scanners,
@@ -182,6 +184,28 @@ Detalhes que valem saber:
     • flask-cors 4.0.0: 5 falha(s), pior HIGH → atualize para 6.0.0 ou mais nova
   ```
 
+- **Prioridade pela exploração real (CISA KEV e EPSS).** Nem toda CVE é
+  igual. Para cada dependência vulnerável com CVE, o gate consulta:
+  - o catálogo **KEV** da CISA (vulnerabilidades que já estão sendo exploradas
+    de verdade): se a CVE está lá, o achado vira **CRITICAL**;
+  - o **EPSS** do FIRST (chance de a falha ser explorada nos próximos 30 dias):
+    a partir de 10% (`epss_threshold`), o achado vira pelo menos **HIGH**.
+
+  Uma dependência MEDIUM explorada ativamente passa a reprovar. O gate nunca
+  rebaixa e mostra de onde veio a mudança:
+
+  ```
+  [CRITICAL] (osv-scanner) [GHSA-jfh8-c2jp-5v3q] log4j-core 2.14.1 ...
+             ⚠ explorada ativamente (CISA KEV) · EPSS 94.4% de chance de exploração em 30 dias · era MEDIUM
+  ```
+
+  Só consulta a internet quando há dependência vulnerável com CVE, e guarda a
+  resposta por 1 dia (pasta de cache do usuário; mude com
+  `SECURITY_GATE_CACHE`). Sem internet, usa a última cópia ou segue sem a
+  informação, com aviso: o gate nunca quebra por isso. Vai para o JSON
+  (`kev`, `epss`, `original_severity`), o SARIF, o HTML, o Markdown e o texto
+  para a IA. Desligue com `--no-exploit-intel` ou `exploit_intel = false`.
+  Baseline e exceções continuam valendo como antes.
 - **pip-audit só audita o projeto**: usa o `requirements.txt` ou o
   `pyproject.toml` (com `[project]`) e pula com aviso se não houver nenhum.
   Para Poetry, Pipfile e lockfiles, o osv-scanner cobre. Se o
@@ -628,6 +652,8 @@ group = true                # junta o mesmo problema de scanners diferentes
 gitignore = true            # pula o que o .gitignore ignora
 exclude_examples = true     # examples/, demo/, tutorial/ só avisam (LOW)
 semgrep_taint = true        # regras de fluxo de dado no semgrep
+exploit_intel = true        # CISA KEV e EPSS nas dependências (consulta a internet)
+epss_threshold = 0.1        # EPSS a partir do qual a dependência vira HIGH
 timeout = 300               # segundos por scanner
 # jobs = 4                  # scanners ao mesmo tempo
 strict = false              # scanner com erro REPROVA
@@ -681,6 +707,8 @@ português.
 | `--no-gitignore` | analisa também o que o `.gitignore` ignora |
 | `--no-exclude-examples` | trata `examples/`, `demo/`... como produção |
 | `--no-taint` | o semgrep não roda as regras de fluxo de dado |
+| `--no-exploit-intel` | não consulta CISA KEV nem EPSS para as dependências |
+| `--epss-threshold N` | EPSS (0 a 1) a partir do qual a dependência vira HIGH (padrão: `0.1`) |
 | **Exceções e baseline** | |
 | `--ignore REGRA[:arquivo[:linha]]...` | exceções |
 | `--baseline ARQ` | usa esse baseline |
