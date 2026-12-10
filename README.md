@@ -568,7 +568,7 @@ bloqueia se reprovar. No seu projeto, crie o `.pre-commit-config.yaml`:
 ```yaml
 repos:
   - repo: https://github.com/vitorricardinho-del/security-gate
-    rev: v5.16.0
+    rev: v5.17.0
     hooks:
       - id: security-gate
 ```

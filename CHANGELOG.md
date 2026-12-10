@@ -3,7 +3,10 @@
 Formato baseado em [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/).
 Versões seguem [SemVer](https://semver.org/lang/pt-BR/): `MAIOR.MENOR.CORREÇÃO`.
 
-## [Não lançado]
+## [5.17.0] — 2026-12-09
+
+Dependência vulnerável que está sendo explorada de verdade sobe de gravidade:
+CVE no catálogo KEV da CISA vira CRITICAL e EPSS alto vira HIGH.
 
 ### Adicionado
 - **Prioridade pela exploração real nas dependências (CISA KEV e EPSS).** Para
