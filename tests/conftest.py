@@ -30,6 +30,17 @@ def estado_limpo():
     sg.SCANNERS.update(scanners)
 
 
+@pytest.fixture(autouse=True)
+def sem_internet(monkeypatch, tmp_path_factory):
+    """Teste nunca consulta CISA KEV/EPSS de verdade nem usa o cache do usuário."""
+    monkeypatch.setenv("SECURITY_GATE_CACHE", str(tmp_path_factory.mktemp("cache")))
+
+    def _bloqueado(url):
+        raise OSError(f"teste sem internet: {url}")
+
+    monkeypatch.setattr(sg, "_baixar_json", _bloqueado)
+
+
 @pytest.fixture
 def projeto(tmp_path):
     """Cria arquivos num projeto temporário: projeto({"app.py": "..."})."""
