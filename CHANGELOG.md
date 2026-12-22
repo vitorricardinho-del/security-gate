@@ -17,8 +17,11 @@ Correções achadas ao usar o gate num projeto Flask + Supabase real.
 ### Mudado
 - Scanner com erro ou tempo esgotado: o resultado agora é **⚠ INCOMPLETO**, e
   não mais "✔ PASSOU — mas incompleto", no terminal, Markdown, HTML e texto
-  para a IA. Vale também quando nenhum scanner rodou. Os códigos de saída e os
-  campos `resultado`/`result` do JSON **não mudaram**.
+  para a IA. Vale também quando nenhum scanner rodou. Os campos
+  `resultado`/`result` do JSON não mudaram.
+- **Código de saída 3 quando todos os scanners dão erro** (antes era `0`): nada
+  foi conferido, então o CI não pode ficar verde. Na GitHub Action, `result`
+  vira `error`. Se só parte falhar, continua `0`; com `--strict`, continua `1`.
 - pip-audit e osv-scanner guardam até 60s do tempo limite para a consulta
   reserva: a consulta completa tem 240s dos 300s padrão.
 

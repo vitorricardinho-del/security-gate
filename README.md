@@ -140,17 +140,18 @@ Por padrão o gate **reprova se achar `HIGH` ou `CRITICAL`** e só avisa para
 
 Se um scanner instalado **dá erro ou estoura o tempo**, ele não vira "0
 achados": aparece em "Com erro", com o motivo, e o resultado vira
-**⚠ INCOMPLETO** no lugar de PASSOU (no JSON, `"incompleto": true`). O código
-de saída continua `0`; com `--strict`, isso reprova.
+**⚠ INCOMPLETO** no lugar de PASSOU (no JSON, `"incompleto": true`). Se
+outros scanners terminaram, o código de saída continua `0`, e com `--strict`
+isso reprova. Se **nenhum** terminou, nada foi conferido e o código é `3`.
 
 ### Exit codes
 
 | Código | Significado |
 |--------|-------------|
-| `0` | PASSOU, ou INCOMPLETO sem `--strict` (scanner com erro ou parcial) |
+| `0` | PASSOU, ou INCOMPLETO sem `--strict` (parte dos scanners com erro ou parcial) |
 | `1` | REPROVOU (achou algo que a política barra, ou scanner com erro em `--strict`) |
 | `2` | Erro de uso (caminho ou severidade inválida) |
-| `3` | Nenhum scanner rodou (instale ao menos um) |
+| `3` | Nada foi conferido: nenhum scanner rodou (instale ao menos um) ou todos deram erro |
 
 ### Desempenho
 
@@ -213,7 +214,7 @@ Detalhes que valem saber:
   Baseline e exceções continuam valendo como antes.
 - **pip-audit só audita o projeto**: usa o `requirements.txt` ou o
   `pyproject.toml` (com `[project]`) e pula com aviso se não houver nenhum.
-  Para Poetry, Pipfile e lockfiles, o osv-scanner cobre. 
+  Para Poetry, Pipfile e lockfiles, o osv-scanner cobre.
 - **Versões que não combinam.** Quando as bibliotecas do projeto conflitam
   entre si, o pip testa uma versão atrás da outra e pode não terminar. Nesse
   caso o gate confere o que dá e o resultado fica **INCOMPLETO**, dizendo o

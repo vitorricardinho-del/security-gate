@@ -3874,8 +3874,9 @@ def _texto_incompleto(result: GateResult, curto: bool = False) -> str:
         txt = T("nada bloqueante no que foi conferido, mas faltou uma parte.")
     if result.failed:
         nomes = [x.split(" (", 1)[0] for x in result.failed] if curto else result.failed
-        txt += " " + T("Com erro ou parcial: {lista}. Use --strict para reprovar nesse caso.",
-                       lista=", ".join(nomes))
+        txt += " " + T("Com erro ou parcial: {lista}.", lista=", ".join(nomes))
+        if not result.nada_rodou:  # sem nada conferido, o código de saída já é 3
+            txt += " " + T("Use --strict para reprovar nesse caso.")
     return txt
 
 
@@ -5508,8 +5509,8 @@ _EN: dict[str, str] = {
     "nenhum scanner terminou: nada foi conferido.": "no scanner finished: nothing was checked.",
     "nada bloqueante no que foi conferido, mas faltou uma parte.":
         "nothing blocking in what was checked, but part of it is missing.",
-    "Com erro ou parcial: {lista}. Use --strict para reprovar nesse caso.":
-        "Failed or partial: {lista}. Use --strict to fail in this case.",
+    "Com erro ou parcial: {lista}.": "Failed or partial: {lista}.",
+    "Use --strict para reprovar nesse caso.": "Use --strict to fail in this case.",
     "parcial: {motivo}": "partial: {motivo}",
     "Nada foi conferido.": "Nothing was checked.",
     "_Nada foi conferido._": "_Nothing was checked._",
@@ -5762,6 +5763,9 @@ _EN: dict[str, str] = {
     "baseline inválido ({erro}); ignorando.": "invalid baseline ({erro}); ignoring it.",
     "baseline não encontrado: {arquivo}": "baseline not found: {arquivo}",
     "só arquivos alterados desde '{ref}' ({n} arquivo(s))": "only files changed since '{ref}' ({n} file(s))",
+    "Nenhum scanner terminou.": "No scanner finished.",
+    "Resolva o erro acima ou aumente o tempo limite (--timeout). Código de saída: 3.":
+        "Fix the error above or raise the time limit (--timeout). Exit code: 3.",
     "Nenhum scanner rodou.": "No scanner ran.",
     "Instale pelo menos um (ex: pip install bandit) ou verifique a opção --only.":
         "Install at least one (e.g. pip install bandit) or check the --only option.",
@@ -6517,6 +6521,13 @@ def main() -> int:
         else:
             save_text(ai_prompt, prompt)
 
+    # Nada foi conferido: não pode sair com 0 (o CI ficaria verde sem checar nada).
+    # Com --strict, scanner com erro continua sendo REPROVOU (1).
+    if result.nada_rodou and result.failed and not result.strict_failed:
+        print(f"\n{C.YELLOW}{T('Nenhum scanner terminou.')}{C.END} "
+              + T("Resolva o erro acima ou aumente o tempo limite (--timeout). "
+                  "Código de saída: 3."))
+        return 3
     if not result.ran and not result.failed:
         print(f"\n{C.YELLOW}{T('Nenhum scanner rodou.')}{C.END} "
               + T("Instale pelo menos um (ex: pip install bandit) ou verifique a opção --only."))

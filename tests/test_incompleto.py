@@ -34,7 +34,7 @@ def test_scanner_com_erro_vira_incompleto(tmp_path, capsys, scanners, quiet):
     sg._QUIET = quiet
     r = _gate(tmp_path, scanners)
     capsys.readouterr()
-    assert r.passed and r.incompleto()  # o exit code continua o mesmo sem --strict
+    assert r.passed and r.incompleto()  # não é REPROVOU: quem decide o código é o main
     for nome, texto in _saidas(r, capsys).items():
         assert "INCOMPLETO" in texto and "PASSOU" not in texto, nome
         assert "✔" not in texto, nome
@@ -50,6 +50,24 @@ def test_nenhum_scanner_terminou_diz_que_nada_foi_conferido(tmp_path, capsys):
 def test_scanner_pulado_sem_nenhum_rodar_nao_parece_aprovado(cli, projeto):
     r = cli(projeto({"a.txt": "x"}), "--only", "pip-audit", "--no-config")
     assert r.returncode == 3 and "PASSOU" not in r.stdout and "INCOMPLETO" in r.stdout
+
+
+@pytest.mark.parametrize("scanners, extra, codigo", [
+    ({"_quebra": _quebra}, [], 3),                                  # nada foi conferido
+    ({"_quebra": _quebra}, ["--strict"], 1),                        # estrito continua REPROVOU
+    ({"_quebra": _quebra, "_ok": lambda ctx: []}, [], 0),           # falha parcial não mudou
+    ({"_quebra": _quebra, "_ok": lambda ctx: []}, ["--strict"], 1),
+    ({"_ok": lambda ctx: []}, [], 0),
+])
+def test_codigo_de_saida(monkeypatch, tmp_path, capsys, scanners, extra, codigo):
+    sg.SCANNERS.update({n: (None, f) for n, f in scanners.items()})
+    monkeypatch.setattr("sys.argv", ["security-gate", str(tmp_path), "--no-config", *extra,
+                                     "--only", *scanners])
+    assert sg.main() == codigo
+    saida = capsys.readouterr().out
+    assert ("Nenhum scanner terminou" in saida) is (codigo == 3)
+    # a dica do --strict só ajuda quando o gate ainda sai com 0
+    assert ("Use --strict" in saida) is (codigo == 0 and "_quebra" in scanners)
 
 
 def test_tudo_certo_continua_passou(tmp_path, capsys):
