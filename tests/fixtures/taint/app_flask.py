@@ -1,11 +1,13 @@
 # Exemplos para as regras de fluxo de dado (taint) do semgrep.
 # "ruleid: X" = a linha seguinte TEM que ser apontada pela regra X.
 # "ok: X"     = a linha seguinte NÃO pode ser apontada pela regra X.
+import io
 import os
 import pickle
 import sqlite3
 import subprocess
 
+import openpyxl
 import requests
 import yaml
 from flask import Flask, redirect, render_template_string, request, send_file, url_for
@@ -62,6 +64,29 @@ def arquivo2():
     # ok: sg-taint-py-path
     with open(os.path.join("uploads", nome)) as f:
         return f.read()
+
+
+@app.route("/planilha", methods=["POST"])
+def planilha():
+    dados = request.files["f"].read()
+    # ok: sg-taint-py-path
+    return send_file(io.BytesIO(dados), mimetype="image/png")
+
+
+@app.route("/planilha2", methods=["POST"])
+def planilha2():
+    memoria = io.BytesIO(request.files["f"].read())
+    livro = openpyxl.load_workbook(memoria)
+    livro.save(memoria)
+    # ok: sg-taint-py-path
+    return send_file(memoria, download_name="x.xlsx")
+
+
+@app.route("/planilha3", methods=["POST"])
+def planilha3():
+    livro = openpyxl.load_workbook(io.BytesIO(request.files["f"].read()))
+    # ruleid: sg-taint-py-path
+    return send_file(livro["A"]["1"].value)
 
 
 @app.route("/proxy")

@@ -49,7 +49,7 @@ sai com **0**.
 
 - **6 scanners num comando só**: regras próprias + bandit, semgrep, pip-audit,
   osv-scanner e gitleaks. Usa os que estiverem instalados e pula o resto.
-- **55 regras próprias** para Flask, Supabase, Node/Express, front-end
+- **56 regras próprias** para Flask, Supabase, Node/Express, front-end
   (React, Vue, Svelte, Angular), Docker e GitHub Actions, cada uma com dica de
   correção e classificada por **CWE** e **OWASP Top 10**.
 - **17 regras de fluxo de dado (taint)** no semgrep: seguem o dado da
@@ -139,14 +139,15 @@ Por padrão o gate **reprova se achar `HIGH` ou `CRITICAL`** e só avisa para
 `MEDIUM` e `LOW`. Mude com `--fail-on` ou `fail_on` no `security_gate.toml`.
 
 Se um scanner instalado **dá erro ou estoura o tempo**, ele não vira "0
-achados": aparece em "Com erro", com o motivo, e o resultado avisa que ficou
-**incompleto**. Com `--strict`, isso reprova.
+achados": aparece em "Com erro", com o motivo, e o resultado vira
+**⚠ INCOMPLETO** no lugar de PASSOU (no JSON, `"incompleto": true`). O código
+de saída continua `0`; com `--strict`, isso reprova.
 
 ### Exit codes
 
 | Código | Significado |
 |--------|-------------|
-| `0` | PASSOU |
+| `0` | PASSOU, ou INCOMPLETO sem `--strict` (scanner com erro ou parcial) |
 | `1` | REPROVOU (achou algo que a política barra, ou scanner com erro em `--strict`) |
 | `2` | Erro de uso (caminho ou severidade inválida) |
 | `3` | Nenhum scanner rodou (instale ao menos um) |
@@ -154,6 +155,8 @@ achados": aparece em "Com erro", com o motivo, e o resultado avisa que ficou
 ### Desempenho
 
 Os scanners rodam todos ao mesmo tempo, com limite de 300s cada.
+No pip-audit e no osv-scanner, até 60s desse limite ficam guardados para a
+consulta reserva (veja [Scanners](#scanners)).
 
 ```bash
 security-gate . --timeout 120   # corta o scanner que passar de 120s
@@ -210,9 +213,16 @@ Detalhes que valem saber:
   Baseline e exceções continuam valendo como antes.
 - **pip-audit só audita o projeto**: usa o `requirements.txt` ou o
   `pyproject.toml` (com `[project]`) e pula com aviso se não houver nenhum.
-  Para Poetry, Pipfile e lockfiles, o osv-scanner cobre. Se o
-  `requirements.txt` tem versões que não instalam juntas, o pip-audit falha e
-  o gate explica o motivo.
+  Para Poetry, Pipfile e lockfiles, o osv-scanner cobre. 
+- **Versões que não combinam.** Quando as bibliotecas do projeto conflitam
+  entre si, o pip testa uma versão atrás da outra e pode não terminar. Nesse
+  caso o gate confere o que dá e o resultado fica **INCOMPLETO**, dizendo o
+  que faltou: o pip-audit consulta só as versões exatas (`==`) e lista as
+  bibliotecas sem conferir; o osv-scanner consulta só o que está escrito nos
+  arquivos, sem as indiretas.
+- **semgrep com a telemetria desligada.** Com `SEMGREP_SEND_METRICS=off`, o
+  `--config auto` não funciona. O gate usa então pacotes fixos (`p/flask`,
+  `p/python`, `p/javascript`, `p/security-audit`), sem enviar métricas.
 - **gitleaks roda com `--redact`**: o segredo nunca é gravado em disco pelo
   gate.
 
@@ -273,7 +283,9 @@ proteção:
 
 - SG028: `CSRFProtect`, `FlaskForm` ou `SESSION_COOKIE_SAMESITE = 'Lax'`/`'Strict'`.
   APIs que usam token, e não sessão, não são acusadas.
-- SG029: `flask-limiter` no projeto ou um contador próprio de tentativas na rota.
+- SG029: `flask-limiter` no projeto um contador próprio de tentativas na
+  rota, ou responder **429** (na rota, numa função que ela chama, num decorator
+  ou num `before_request`), com qualquer nome.
 - SG030: `flask-talisman`, `after_request` ou `<meta>` de CSP no template.
 
 ### Supabase
@@ -291,6 +303,7 @@ proteção:
 | SG032 | HIGH | **chave secreta em variável pública** (`NEXT_PUBLIC_`, `VITE_`, `REACT_APP_`, `EXPO_PUBLIC_`, `NUXT_PUBLIC_` com `SERVICE_ROLE`, `SECRET`, `PRIVATE` ou `PASSWORD` no nome) |
 | SG051 | HIGH / CRITICAL | ao vivo: o visitante **lê linhas** de uma tabela ([veja](#supabase-ao-vivo)) |
 | SG052 | MEDIUM | ao vivo: o visitante **lista os arquivos** de um bucket |
+| SG056 | HIGH | `.sql`: `create view` sem `with (security_invoker = true)`: a view **passa por cima do RLS** (MEDIUM se ela já filtra por `auth.uid()`) |
 
 Sobre as migrações `.sql`:
 
@@ -299,6 +312,9 @@ Sobre as migrações `.sql`:
 - O SG023 só vale em projeto que usa Supabase (dependência, `.env`, pasta
   `supabase/` ou SQL com `auth.uid()`, `to anon`, `storage.buckets`...).
   SQLite, Prisma ou Postgres atrás de back-end próprio não são acusados.
+- No SG056, o `alter view ... set (security_invoker = true)` também pode estar
+  em outro arquivo. Em migrações numeradas a ordem conta: um `create or replace
+  view` posterior, sem a opção, desliga a proteção e volta a ser acusado.
 - Ligou o RLS pelo painel? Marque a linha com `-- gate: ignore SG023` ou use
   o [`--supabase-live`](#supabase-ao-vivo), que confere o banco de verdade.
 - O SG032 lê os arquivos `.env*`, mesmo os que estão no `.gitignore`: o build
@@ -310,7 +326,7 @@ Também olham o `<script>` dentro dos templates `.html`.
 
 | Regra | Gravidade | O que pega |
 |-------|-----------|------------|
-| SG033 | MEDIUM | **XSS**: dado dinâmico em `innerHTML`, `outerHTML`, `insertAdjacentHTML`, `document.write`, `$(...).html(x)`, `dangerouslySetInnerHTML`, `v-html`, `{@html}`, `bypassSecurityTrustHtml`. Texto fixo e `DOMPurify.sanitize(...)` não contam. |
+| SG033 | MEDIUM | **XSS**: dado dinâmico em `innerHTML`, `outerHTML`, `insertAdjacentHTML`, `document.write`, `$(...).html(x)`, `dangerouslySetInnerHTML`, `v-html`, `{@html}`, `bypassSecurityTrustHtml`. Texto fixo (também somado ou em `cond ? 'a' : 'b'`) e `DOMPurify.sanitize(...)` não contam. |
 | SG034 | HIGH | `eval(...)`, `new Function(...)`, `setTimeout('texto')`. Em `.html`, só dentro de `<script>` e atributos `on...=`. |
 | SG035 | MEDIUM | token, JWT ou senha guardado no `localStorage` / `sessionStorage` |
 | SG036 | MEDIUM | `addEventListener('message', ...)` que não confere `event.origin` (Web Worker não conta) |

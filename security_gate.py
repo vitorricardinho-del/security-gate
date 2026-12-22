@@ -216,6 +216,14 @@ class ScannerError(Exception):
     """O scanner rodou mas quebrou: NÃO pode virar '0 achados' (falso PASSOU)."""
 
 
+class ScannerParcial(Exception):
+    """O scanner conferiu só uma parte: os achados valem, mas o resultado fica incompleto."""
+
+    def __init__(self, motivo: str, achados: list):
+        super().__init__(motivo)
+        self.achados = achados
+
+
 # --------------------------------------------------------------------------- #
 # Modelos
 # --------------------------------------------------------------------------- #
@@ -464,6 +472,14 @@ MAX_FILE_BYTES = 1_000_000
 
 # texto fixo em JS: '...', "..." ou `...` sem ${...} (não é XSS)
 _JS_TEXTO_FIXO = r"""('[^'\n]*'|"[^"\n]*"|`[^`$]*`)"""
+# ... um ou mais textos fixos somados, ou escolhidos por ternário (cond ? 'a' : 'b').
+# A condição não pode ter parêntese aberto: em nome + (x ? 'a' : 'b') o nome é dinâmico.
+_JS_SOMA_FIXA = _JS_TEXTO_FIXO + r"(\s*\+\s*" + _JS_TEXTO_FIXO + r")*"
+_JS_CONDICAO = (r"""(?:[^?;:,()'"`\n]|\?[.?]|'[^'\n]*'|"[^"\n]*\""""
+                r"""|\((?:[^()'"`\n]|'[^'\n]*'|"[^"\n]*"|\([^()'"`\n]*\))*\))+""")
+# sem \s* depois do ':' (a condição já aceita espaço): duas opções ali = custo exponencial
+_JS_SO_FIXO = (r"(?:" + _JS_CONDICAO + r"\?\s*" + _JS_SOMA_FIXA + r"\s*:)*\s*" + _JS_SOMA_FIXA)
+_INNER_HTML_RE = re.compile(r"\.(inner|outer)HTML\s*\+?=(?!=)")
 # expressão {{ ... }} do Jinja (não o {{ __html: ... }} do React)
 _JINJA_EXPR_RE = re.compile(r"\{\{(?!\s*__html\b)[^{}]*?\}\}")
 # linha que termina pedindo o valor na linha seguinte: '=', '+=', '(', ',' ou ':'
@@ -633,11 +649,11 @@ LINE_RULES = [
         "id": "SG033", "sev": "MEDIUM", "ext": FRONT_EXT,
         # texto fixo ('' ou "<b>ok</b>") não é XSS; variável ou `${...}` é
         "re": re.compile(r"dangerouslySetInnerHTML\s*=\s*\{\{\s*__html\s*:"
-                         r"(?!\s*" + _JS_TEXTO_FIXO + r"\s*\})"
+                         r"(?!" + _JS_SO_FIXO + r"\s*\})"
                          r"|\.(inner|outer)HTML\s*\+?=(?!=)"
-                         r"(?!\s*" + _JS_TEXTO_FIXO + r"\s*([;,)}]|$))"
+                         r"(?!" + _JS_SO_FIXO + r"\s*([;,)}]|$))"
                          r"|\binsertAdjacentHTML\(\s*['\"]\w+['\"]\s*,"
-                         r"(?!\s*" + _JS_TEXTO_FIXO + r"\s*\))"
+                         r"(?!" + _JS_SO_FIXO + r"\s*\))"
                          r"|\bdocument\.write(ln)?\("
                          r"|\$\([^)]*\)\.html\((?!\s*[)'\"])"
                          r"|\bv-html\s*=|\{@html\s|\bset:html\s*="
@@ -781,6 +797,7 @@ RULE_INFO.update({
     "SG050": ("MEDIUM", "GitHub Actions: permissions: write-all"),
     "SG051": ("HIGH", "Supabase ao vivo: visitante (chave anon) lê a tabela (CRITICAL se tem dado sensível)"),
     "SG052": ("MEDIUM", "Supabase ao vivo: visitante (chave anon) lista os arquivos do bucket"),
+    "SG056": ("HIGH", "View do Supabase sem security_invoker (passa por cima do RLS)"),
 })
 
 # Classificação padrão de cada regra própria: CWE (MITRE) e OWASP Top 10 2021.
@@ -853,6 +870,7 @@ RULE_CWE: dict[str, tuple[str, str]] = {
     "SG053": ("CWE-943", "A03:2021"),   # NoSQL injection
     "SG054": ("CWE-79", "A03:2021"),
     "SG055": ("CWE-798", "A07:2021"),
+    "SG056": ("CWE-863", "A01:2021"),   # autorização incorreta: view ignora o RLS
 }
 # OWASP para quem só traz a CWE (regras de fluxo, bandit, semgrep)
 CWE_OWASP = {cwe: owasp for cwe, owasp in RULE_CWE.values()}
@@ -1117,6 +1135,18 @@ def _proxima_linha_de_codigo(lines: list[str], n: int, ext: str) -> str:
         if linha.strip():
             return "" if _is_comment(linha, ext) else linha.strip()
     return ""
+
+
+def _junta_expressao(alvo: str, lines: list[str], n: int, ext: str, strip) -> str:
+    """Junta as linhas seguintes que começam com ?, : ou + (ternário ou soma quebrados)."""
+    for linha in lines[n:n + 6]:
+        parte = linha.strip()
+        if parte and alvo.endswith(parte):
+            continue  # já entrou como "próxima linha"
+        if not parte.startswith(("?", ":", "+")) or _is_comment(linha, ext):
+            break
+        alvo = alvo.rstrip() + " " + (strip.sub("", parte) if strip else parte)
+    return alvo
 
 
 def _py_sem_comentarios(texto: str) -> list[str]:
@@ -1424,6 +1454,16 @@ SQL_ALTER_TABLE_RE = re.compile(
     r"^alter\s+table\s+(?:if\s+exists\s+)?(?:only\s+)?" + _SQL_NOME)
 SQL_POLICY_RE = re.compile(
     r"^create\s+policy\s+(?:\"[^\"]+\"|[\w]+)\s+on\s+" + _SQL_NOME + r"(.*)$")
+SQL_CREATE_VIEW_RE = re.compile(
+    r"^create\s+(?:or\s+replace\s+)?(?:(?:global\s+|local\s+)?(temp|temporary)\s+)?"
+    r"(?:recursive\s+)?view\s+" + _SQL_NOME + r"\s*(?:\([^)]*\)\s*)?"
+    r"(?:with\s*\(([^)]*)\)\s*)?as\b(.*)$")
+SQL_ALTER_VIEW_RE = re.compile(
+    r"^alter\s+view\s+(?:if\s+exists\s+)?" + _SQL_NOME + r"\s+(set|reset)\s*\(([^)]*)\)")
+SQL_DROP_VIEW_RE = re.compile(r"^drop\s+view\s+(?:if\s+exists\s+)?(.+?)(?:\s+(?:cascade|restrict))?$")
+SQL_ACESSO_VIEW_RE = re.compile(
+    r"^(grant|revoke)\s+(.+?)\s+on\s+(?:table\s+)?(.+?)\s+(?:to|from)\s+(.+)$")
+SQL_INVOKER_RE = re.compile(r"\bsecurity_invoker\b(?:\s*=\s*'?(\w+)'?)?")
 SQL_DOLLAR_RE = re.compile(r"\$[A-Za-z_]*\$")
 SQL_ESCRITA = {"all", "insert", "update", "delete"}
 
@@ -1544,6 +1584,84 @@ def _sql_rls_ligado(textos: list[str]) -> set[tuple[str, str]]:
     return ligadas
 
 
+def _sql_invoker(opcoes: str | None) -> bool | None:
+    """security_invoker nas opções da view: ligado, desligado ou None (não citado)."""
+    m = SQL_INVOKER_RE.search(opcoes or "")
+    return None if not m else (m.group(1) or "true") in ("true", "on", "1", "yes")
+
+
+def _sql_nomes(lista: str) -> list[tuple[str, str]]:
+    achados = (re.fullmatch(_SQL_NOME, x.strip()) for x in lista.split(","))
+    return [_sql_nome(m.group(1), m.group(2)) for m in achados if m]
+
+
+def _sql_views_abertas(arquivos: list[tuple[str, str]]) -> dict[tuple[str, int], tuple[str, bool]]:
+    """
+    Views que leem as tabelas com o poder de quem as criou, passando por cima do
+    RLS: {(arquivo, linha): (nome, filtra pelo usuário logado?)}.
+
+    O 'alter view ... set (security_invoker = true)' pode estar em outro arquivo.
+    A ordem importa: um 'create or replace view' sem a opção apaga a que já
+    existia. Entre arquivos, a ordem só é conhecida em migrações numeradas da
+    mesma pasta; nos outros casos o alter vale onde estiver.
+    """
+    # (arquivo, posição, linha, protege?, é drop?, filtra pelo usuário?)
+    eventos: dict[tuple[str, str], list[tuple[str, int, int, bool, bool, bool]]] = {}
+    fechadas: dict[tuple[str, str], set[str]] = {}
+    abertas: set[tuple[str, str]] = set()
+    for rel, texto in arquivos:
+        for pos, (linha, cmd) in enumerate(_sql_comandos(texto)):
+            if m := SQL_CREATE_VIEW_RE.match(cmd):
+                if not m.group(1):
+                    filtra = re.search(r"\bauth\.(uid|jwt)\s*\(", m.group(5)) is not None
+                    eventos.setdefault(_sql_nome(m.group(2), m.group(3)), []).append(
+                        (rel, pos, linha, bool(_sql_invoker(m.group(4))), False, filtra))
+            elif m := SQL_ALTER_VIEW_RE.match(cmd):
+                valor = _sql_invoker(m.group(4))
+                if valor is not None:
+                    eventos.setdefault(_sql_nome(m.group(1), m.group(2)), []).append(
+                        (rel, pos, linha, valor and m.group(3) == "set", False, False))
+            elif m := SQL_DROP_VIEW_RE.match(cmd):
+                for nome in _sql_nomes(m.group(1)):
+                    eventos.setdefault(nome, []).append((rel, pos, linha, True, True, False))
+            elif m := SQL_ACESSO_VIEW_RE.match(cmd):
+                papeis = {p.strip().strip('"') for p in m.group(4).split(",")}
+                le = re.search(r"\b(all|select)\b", m.group(2))
+                for nome in _sql_nomes(m.group(3)) if le else []:
+                    if m.group(1) == "revoke":
+                        fechadas.setdefault(nome, set()).update(papeis)
+                    elif papeis & {"anon", "authenticated", "public"}:
+                        abertas.add(nome)
+
+    def numero(rel: str) -> tuple[str, int] | None:
+        pasta, _, nome = rel.rpartition("/")
+        m = re.match(r"\d+", nome)
+        return (pasta, int(m.group())) if m else None
+
+    def depois(b, a) -> bool | None:
+        """b roda depois de a? None = não dá para saber."""
+        if b[0] == a[0]:
+            return b[1] > a[1]
+        nb, na = numero(b[0]), numero(a[0])
+        if nb and na and nb[0] == na[0] and nb[1] != na[1]:
+            return nb[1] > na[1]
+        return None
+
+    saida = {}
+    for nome, lista in eventos.items():
+        sem_acesso = fechadas.get(nome, set()) >= {"anon", "authenticated"} and nome not in abertas
+        if nome[0] != "public" or sem_acesso:
+            continue
+        for ev in lista:
+            if ev[3]:
+                continue
+            corrigida = any(o[3] and (depois(o, ev) or (depois(o, ev) is None and not o[4]))
+                            for o in lista)
+            if not corrigida:
+                saida[(ev[0], ev[2])] = (nome[1], ev[5])
+    return saida
+
+
 def _sql_valores(tupla: str) -> list[str]:
     return [v.strip() for v in re.findall(r"'(?:[^']|'')*'|[^,]+", tupla)]
 
@@ -1574,13 +1692,27 @@ def _sql_papeis(resto: str) -> set[str]:
 
 
 def _check_sql(texto: str, rel: str, rls_ligado: set[tuple[str, str]],
-               supabase: bool = True) -> list[Finding]:
+               supabase: bool = True,
+               views: dict[tuple[str, int], tuple[str, bool]] | None = None) -> list[Finding]:
     achados: list[Finding] = []
 
     def add(regra: str, linha: int, msg: str, fix: str, sev: str | None = None):
         if regra not in _CUSTOM_DISABLED:
             achados.append(Finding(tool="custom", severity=sev or RULE_INFO[regra][0],
                                    rule=regra, message=msg, file=rel, line=linha, fix=fix))
+
+    if supabase:
+        for (arquivo, linha), (view, filtra) in (views or {}).items():
+            if arquivo == rel:
+                add("SG056", linha,
+                    M("View '{view}' sem security_invoker: ela lê as tabelas como dona e passa "
+                      "por cima do RLS (quem tem a chave anon pode ver todas as linhas)", view=view)
+                    + (M(" [a view já filtra pelo usuário logado: confira]") if filtra else ""),
+                    M("Crie com: create view {view} with (security_invoker = true) as ... ou rode: "
+                      "alter view {view} set (security_invoker = true); (Postgres 15 ou mais novo; "
+                      "um create or replace view sem a opção desliga de novo). Se ela é pública de "
+                      "propósito, marque: -- gate: ignore SG056", view=view),
+                    sev="MEDIUM" if filtra else None)
 
     vistas: set[tuple[str, str]] = set()
     for linha, cmd in _sql_comandos(texto):
@@ -1681,7 +1813,14 @@ SESSAO_RE = re.compile(r"\bsession\[|\bsession\.(get|pop)\(|flask_login|login_us
 CSRF_RE = re.compile(r"CSRFProtect|csrf\.init_app|FlaskForm|SeaSurf|csrf_token|X-CSRF"
                      r"""|SESSION_COOKIE_SAMESITE['"]?\]?\s*[=:]\s*['"](?i:lax|strict)""")
 LIMITE_PROJETO_RE = re.compile(r"flask_limiter|\bLimiter\(|limiter\.limit|ratelimit", re.I)
-LIMITE_ROTA_RE = re.compile(r"(?i)tentativa|attempt|rate.?limit|bloque|lockout|too.?many")
+LIMITE_ROTA_RE = re.compile(r"(?i)tentativa|attempt|rate.?limit|bloque|lockout|too.?many"
+                            r"|throttl")
+# responde 429 (Too Many Requests): é limite, seja qual for o nome da função.
+# Só conta quem DEVOLVE 429; comparar o status de outra API (== 429) não conta.
+RESPONDE_429_RE = re.compile(r"\babort\(\s*429\b|\breturn\b[^\n]*,\s*429\b|\)\s*,\s*429\s*$"
+                             r"|\bstatus(_code)?\s*=\s*429\b|\braise\s+(\w+\.)*TooManyRequests\b"
+                             r"|\b(abort\(|return\b[^\n]*,|status(_code)?\s*=)\s*(\w+\.)*"
+                             r"TOO_MANY_REQUESTS\b", re.M)
 CABECALHOS_RE = re.compile(r"(?i)talisman|x-frame-options|content-security-policy"
                            r"|frame-ancestors|secure_headers")
 
@@ -1712,6 +1851,53 @@ def _rotas_flask(lines: list[str]):
         yield inicio + 1, "\n".join(bloco), nome, "\n".join(corpo)
 
 
+def _funcoes_py(lines: list[str]):
+    """(decorators, nome, corpo) de cada função do arquivo."""
+    decorators: list[str] = []
+    for i, linha in enumerate(lines):
+        m = re.match(r"(\s*)(?:async\s+)?def\s+(\w+)", linha)
+        if not m:
+            if linha.lstrip().startswith("@"):
+                decorators.append(linha.strip())
+            elif linha.strip():
+                decorators = []
+            continue
+        corpo = []
+        for prox in lines[i + 1:]:
+            if (prox.strip() and len(prox) - len(prox.lstrip()) <= len(m.group(1))
+                    and not prox.lstrip().startswith(")")):
+                break
+            corpo.append(prox)
+        yield decorators, m.group(2), "\n".join(corpo)
+        decorators = []
+
+
+def _limites_do_projeto(pys: list[tuple[str, str]]) -> tuple[set[str], bool]:
+    """(funções próprias que respondem 429, há um before_request que limita o login?)."""
+    nomes: set[str] = set()
+    geral = False
+    for _, texto in pys:
+        if not RESPONDE_429_RE.search(texto):
+            continue
+        for decorators, nome, corpo in _funcoes_py(texto.splitlines()):
+            if not RESPONDE_429_RE.search(corpo) or any(map(ROUTE_RE.match, decorators)):
+                continue
+            nomes.add(nome)
+            if any(re.search(r"\.before_(app_)?request\b", d) for d in decorators):
+                so_algumas = re.search(r"\brequest\.(path|endpoint|url_rule|blueprint)\b", corpo)
+                geral = geral or not so_algumas or LOGIN_ROTA_RE.search(corpo) is not None
+    return nomes, geral
+
+
+def _usa_funcao(trecho: str, nomes: set[str], modulos: set[str]) -> bool:
+    """O trecho chama (ou usa como decorator) uma das funções? obj.metodo() não conta."""
+    for m in re.finditer(r"(@)?(?:(\w+)\.)?\b(\w+)\b(\s*\()?", trecho):
+        arroba, dono, nome, chamada = m.groups()
+        if nome in nomes and (arroba or chamada) and (not dono or dono in modulos):
+            return True
+    return False
+
+
 def _eh_teste(rel: str) -> bool:
     partes = rel.split("/")
     return any(p in ("tests", "test") for p in partes[:-1]) or partes[-1].startswith("test_")
@@ -1728,6 +1914,8 @@ def _check_flask_project(pys: list[tuple[str, str]], outros: str) -> list[Findin
     app_loc = None
     escrita: list[tuple[str, int]] = []
     logins: list[tuple[str, int, str]] = []
+    funcoes_429, limite_geral = _limites_do_projeto(pys)
+    modulos = {Path(rel).stem for rel, _ in pys}
     for rel, texto in pys:
         lines = texto.splitlines()
         if app_loc is None:
@@ -1742,7 +1930,13 @@ def _check_flask_project(pys: list[tuple[str, str]], outros: str) -> list[Findin
             caminho = " ".join(m.group(2) for m in map(ROUTE_RE.match, decorators.splitlines())
                                if m)
             eh_login = LOGIN_ROTA_RE.search(caminho) or LOGIN_ROTA_RE.search(nome)
-            if eh_login and not LIMITE_ROTA_RE.search(corpo):
+            # decorators sem o caminho da rota: '/login/bloqueado' não é limite
+            trecho = corpo + "\n" + "\n".join(d for d in decorators.splitlines()
+                                              if not ROUTE_RE.match(d))
+            limitado = (limite_geral or LIMITE_ROTA_RE.search(trecho)
+                        or RESPONDE_429_RE.search(corpo)
+                        or _usa_funcao(trecho, funcoes_429, modulos))
+            if eh_login and not limitado:
                 logins.append((rel, n, caminho or nome))
     if app_loc is None and not escrita:
         return []
@@ -1877,6 +2071,8 @@ def run_custom(ctx: ScanContext) -> list[Finding]:
                     if prox:
                         prox = r["strip"].sub("", prox) if r.get("strip") else prox
                         alvo = alvo.rstrip() + " " + prox
+                if r.get("continua") and _INNER_HTML_RE.search(alvo):
+                    alvo = _junta_expressao(alvo, lines, n, ext, r.get("strip"))
                 if r["re"].search(alvo) and not (r.get("unless") and r["unless"].search(texto_regra)):
                     findings.append(Finding(
                         tool="custom", severity=r["sev"], rule=r["id"],
@@ -1908,21 +2104,23 @@ def run_custom(ctx: ScanContext) -> list[Finding]:
     if sqls:
         # o 'enable row level security' pode estar em outra migração: olha todas
         if ctx.changed is None:
-            todos = [t for _, t in sqls]
+            todos = sqls
         else:
             todos = []
             for p in _iter_project_files(path, ctx.excludes):
                 if (p.suffix.lower() in SQL_EXT
                         and not _is_gitignored(_rel(p, path), ctx.gitignored)):
                     try:
-                        todos.append(p.read_text(encoding="utf-8", errors="ignore"))
+                        todos.append((_rel(p, path),
+                                      p.read_text(encoding="utf-8", errors="ignore")))
                     except OSError:
                         continue
-        ligadas = _sql_rls_ligado(todos)
-        supabase = (cita_supabase or any(_SQL_SINAL_SUPABASE.search(t) for t in todos)
+        ligadas = _sql_rls_ligado([t for _, t in todos])
+        views = _sql_views_abertas(todos)
+        supabase = (cita_supabase or any(_SQL_SINAL_SUPABASE.search(t) for _, t in todos)
                     or (ctx.changed is not None and _projeto_usa_supabase(path, ctx.excludes)))
         for rel, texto in sqls:
-            findings.extend(_check_sql(texto, rel, ligadas, supabase))
+            findings.extend(_check_sql(texto, rel, ligadas, supabase, views))
 
     if pys and not {"SG028", "SG029", "SG030"} <= _CUSTOM_DISABLED:
         if ctx.changed is not None:
@@ -2016,17 +2214,120 @@ def run_pip_audit(ctx: ScanContext) -> list[Finding]:
         cmd = ["pip-audit", "-f", "json", str(raiz)]
     else:
         raise ScannerSkip(T("sem requirements.txt nem pyproject.toml com [project] para auditar"))
-    cp = _run(cmd, ctx.timeout)
-    findings: list[Finding] = []
+    limite, reserva = _divide_tempo(ctx.timeout)
+    try:
+        cp = _run(cmd, limite)
+    except subprocess.TimeoutExpired:
+        motivo = T("não deu para descobrir as versões a tempo ({s}s), o que costuma ser "
+                   "biblioteca que não combina com outra (teste: pip install --dry-run)", s=limite)
+        return _pip_audit_versoes_fixas(req, reserva, motivo)
     try:
         data = _json_do_scanner(cp)
     except ScannerError as e:
         if "conflicting dependencies" in (cp.stderr or "") + (cp.stdout or ""):
-            raise ScannerError(
-                str(e).replace(str(req), req.name)
-                + T(" — o requirements.txt tem versões que não instalam juntas; o pip-audit "
-                    "precisa instalar para auditar (o osv-scanner audita sem instalar)")) from None
-        raise
+            motivo = T("{arquivo} tem versões que não instalam juntas", arquivo=req.name)
+            return _pip_audit_versoes_fixas(req, reserva, motivo)
+        raise ScannerError(str(e).replace(str(req), req.name)) from None
+    return _parse_pip_audit(data, req)
+
+
+def _divide_tempo(total: int) -> tuple[int, int]:
+    """(tempo da consulta completa, tempo guardado para a reserva); a soma é o limite."""
+    reserva = min(60, max(1, total // 4))
+    return max(1, total - reserva), reserva
+
+
+_REQ_FIXA_RE = re.compile(r"([A-Za-z0-9][\w.-]*)\s*(?:\[[^\]]*\])?\s*==\s*([\w.!+-]+)")
+
+
+def _linhas_requirements(req: Path, vistos: set[Path] | None = None) -> list[str]:
+    """Itens do requirements, sem comentário, seguindo os '-r outro.txt'."""
+    vistos = set() if vistos is None else vistos
+    if req.resolve() in vistos:
+        return []
+    vistos.add(req.resolve())
+    try:
+        texto = req.read_text(encoding="utf-8-sig", errors="ignore")
+    except OSError:
+        return [f"-r {req.name}"]
+    itens: list[str] = []
+    for bruta in re.sub(r"\\\r?\n", " ", texto).splitlines():
+        linha = re.sub(r"(^|\s)#.*$", "", bruta).strip()
+        m = re.match(r"(?:-r\s*|--requirement[\s=]+)(\S+)", linha)
+        if m:
+            itens += _linhas_requirements(req.parent / m.group(1), vistos)
+        elif linha:
+            itens.append(linha)
+    return itens
+
+
+def _itens_pyproject(caminho: Path) -> list[str]:
+    try:
+        import tomllib  # Python 3.11+
+    except ModuleNotFoundError:
+        return []
+    try:
+        dados = tomllib.loads(caminho.read_text(encoding="utf-8-sig"))
+        return [str(x) for x in dados["project"].get("dependencies") or []]
+    except (OSError, ValueError, KeyError, AttributeError, TypeError):
+        return []
+
+
+def _versoes_fixas(itens: list[str]) -> tuple[dict[str, str], list[str]]:
+    """({pacote: 'pacote==versão'}, nomes dos que não têm uma versão exata)."""
+    fixas: dict[str, str] = {}
+    sem_versao: list[str] = []
+    for item in itens:
+        if item.startswith("-") and not re.match(r"-r\b|-e\b|--editable\b", item):
+            continue  # opção do pip (--index-url...), não é biblioteca
+        spec = re.split(r"\s*;|\s+--hash\b", item, maxsplit=1)[0].strip()
+        m = _REQ_FIXA_RE.fullmatch(spec)
+        if m and _pkg_key(m.group(1)) not in fixas:
+            fixas[_pkg_key(m.group(1))] = f"{m.group(1)}=={m.group(2)}"
+            continue
+        # link pode ter senha/token: nunca vai inteiro para o relatório
+        nome = re.match(r"[A-Za-z0-9][\w.-]*(?!\S*://)", spec)
+        sem_versao.append(spec if m else nome.group() if nome else T("(item por link ou pasta)"))
+    return fixas, list(dict.fromkeys(sem_versao))
+
+
+def _lista_curta(nomes: list[str], maximo: int = 15) -> str:
+    txt = ", ".join(nomes[:maximo])
+    return txt + (T(" e mais {n}", n=len(nomes) - maximo) if len(nomes) > maximo else "")
+
+
+def _pip_audit_versoes_fixas(req: Path, limite: int, motivo: str) -> list[Finding]:
+    """
+    Reserva do pip-audit: consulta só o que tem versão exata (==), sem instalar
+    nem procurar as dependências indiretas. Sempre termina em ScannerParcial
+    (com os achados) ou ScannerError: nunca parece uma conferência completa.
+    """
+    itens = _itens_pyproject(req) if req.name == "pyproject.toml" else _linhas_requirements(req)
+    fixas, faltou = _versoes_fixas(itens)
+    if not fixas:
+        raise ScannerError(motivo + T("; nenhuma biblioteca tem versão exata (==) para conferir "
+                                      "separado"))
+    with tempfile.TemporaryDirectory(prefix="sg_pins_") as pasta:
+        lista = Path(pasta) / "requirements.txt"
+        lista.write_text("\n".join(fixas.values()) + "\n", encoding="utf-8")
+        try:
+            data = _json_do_scanner(_run(["pip-audit", "-r", str(lista), "--no-deps",
+                                          "--disable-pip", "-f", "json"], limite))
+        except (subprocess.TimeoutExpired, ScannerError):
+            raise ScannerError(motivo + T("; a consulta só das versões exatas também "
+                                          "falhou")) from None
+    deps = data.get("dependencies", []) if isinstance(data, dict) else data
+    vistas = {_pkg_key(d.get("name", "")) for d in deps if not d.get("skip_reason")}
+    faltou = [f for k, f in fixas.items() if k not in vistas] + faltou
+    motivo += T("; conferi só as {n} com versão exata (==)", n=len(fixas.keys() & vistas))
+    if faltou:
+        motivo += T("; sem conferir: {lista}", lista=_lista_curta(faltou))
+    raise ScannerParcial(motivo + T("; as indiretas também ficaram de fora"),
+                         _parse_pip_audit(data, req))
+
+
+def _parse_pip_audit(data, req: Path) -> list[Finding]:
+    findings: list[Finding] = []
     deps = data.get("dependencies", []) if isinstance(data, dict) else data
     cache: dict = {}
     for dep in deps:
@@ -2136,9 +2437,13 @@ def run_osv(ctx: ScanContext) -> list[Finding]:
     if not ctx.deps_changed():
         raise ScannerSkip(T("nenhuma dependência mudou"))
     ultimo = None
+    limite, reserva = _divide_tempo(ctx.timeout)
     for cmd in (["osv-scanner", "scan", "source", "-r", "--format", "json", ctx.root],
                 ["osv-scanner", "--format", "json", "-r", ctx.root]):
-        cp = _run(cmd, ctx.timeout)
+        try:
+            cp = _run(cmd, limite)
+        except subprocess.TimeoutExpired:
+            return _osv_sem_resolver(ctx, limite, reserva)
         if "No package sources found" in (cp.stdout or "") + (cp.stderr or ""):
             raise ScannerSkip(T("nenhum arquivo de dependências no projeto"))
         try:
@@ -2148,6 +2453,25 @@ def run_osv(ctx: ScanContext) -> list[Finding]:
             continue  # versão antiga do osv-scanner: tenta a sintaxe antiga
         return parse_osv_json(data, ctx.excludes)
     raise ScannerError(_erro_curto(ultimo)) if ultimo else ScannerError(T("sem saída"))
+
+
+def _osv_sem_resolver(ctx: ScanContext, gasto: int, limite: int) -> list[Finding]:
+    """
+    Reserva do osv-scanner: confere só o que está escrito nos arquivos, sem
+    procurar as dependências indiretas (é isso que trava quando as versões não
+    combinam). Lockfile já traz tudo e não perde nada.
+    """
+    motivo = T("não deu para descobrir as dependências indiretas a tempo ({s}s)", s=gasto)
+    try:
+        cp = _run(["osv-scanner", "scan", "source", "-r", "--no-resolve", "--format", "json",
+                   ctx.root], limite)
+        data = json.loads(cp.stdout or "")
+    except (subprocess.TimeoutExpired, json.JSONDecodeError):
+        raise ScannerError(motivo) from None
+    raise ScannerParcial(
+        motivo + T("; conferi só o que está escrito nos arquivos (em 'lib>=1.0', a versão 1.0) "
+                   "e as indiretas ficaram sem conferir"),
+        parse_osv_json(data, ctx.excludes))
 
 
 # --------------------------------------------------------------------------- #
@@ -2464,7 +2788,10 @@ TAINT_RULES: list[dict] = [
            "Path traversal: dado da requisição decide o caminho do arquivo aberto (../../etc/passwd).",
            "Use send_from_directory(PASTA, nome) ou secure_filename(nome) antes de montar o caminho.",
            [_sink("open($P, ...)", "io.open($P, ...)", "flask.send_file($P, ...)", "send_file($P, ...)",
-                  "os.remove($P)", "os.unlink($P)", "shutil.rmtree($P, ...)", foco="$P")],
+                  "os.remove($P)", "os.unlink($P)", "shutil.rmtree($P, ...)", foco="$P",
+                  # arquivo em memória (BytesIO) não é caminho: send_file(io.BytesIO(dados))
+                  extra=({"pattern-not": "$F(io.BytesIO(...), ...)"},
+                         {"pattern-not-inside": "$P = io.BytesIO(...)\n...\n"}))],
            ("werkzeug.utils.secure_filename(...)", "secure_filename(...)", "os.path.basename(...)"),
            "CWE-22"),
     _regra("sg-taint-py-ssrf", "py", "WARNING",
@@ -2625,6 +2952,21 @@ def semgrep_taint_yaml() -> str:
     return json.dumps({"rules": TAINT_RULES}, ensure_ascii=False, indent=1)
 
 
+# O "--config auto" só funciona com a telemetria do semgrep ligada. Quem desligou
+# recebe estes pacotes fixos (baixados do registro sem enviar métricas).
+SEMGREP_PACOTES = ("p/flask", "p/python", "p/javascript", "p/security-audit")
+
+
+def _semgrep_sem_telemetria() -> bool:
+    return os.environ.get("SEMGREP_SEND_METRICS", "").strip().lower() in ("off", "false", "0")
+
+
+def _semgrep_regras() -> list[str]:
+    if not _semgrep_sem_telemetria():
+        return ["--config", "auto"]
+    return ["--metrics", "off", *(x for p in SEMGREP_PACOTES for x in ("--config", p))]
+
+
 def run_semgrep(ctx: ScanContext) -> list[Finding]:
     if ctx.changed is not None:
         alvos = ctx.changed_abs()
@@ -2632,7 +2974,7 @@ def run_semgrep(ctx: ScanContext) -> list[Finding]:
             raise ScannerSkip(T("nenhum arquivo mudou"))
     else:
         alvos = [ctx.root]
-    cmd = ["semgrep", "scan", "--config", "auto", "--json", "-q"]
+    cmd = ["semgrep", "scan", *_semgrep_regras(), "--json", "-q"]
     regras_taint = ""
     if ctx.semgrep_taint:
         with tempfile.NamedTemporaryFile("w", suffix=".yaml", prefix="sg_taint_", delete=False,
@@ -3103,9 +3445,14 @@ class GateResult:
     timings: dict = field(default_factory=dict)
     total_seconds: float = 0.0
     passed: bool = True
+    nada_rodou: bool = False      # nenhum scanner terminou: nada foi conferido
     target: str = ""
     fail_on: list[str] = field(default_factory=list)
     timestamp: str = ""
+
+    def incompleto(self) -> bool:
+        """Nada reprovou, mas faltou conferir algo: não pode parecer aprovado."""
+        return self.passed and (bool(self.failed) or self.nada_rodou)
 
 
 def apply_policy(findings: list[Finding], fail_on: list[str]) -> bool:
@@ -3409,6 +3756,13 @@ def run_gate(ctx: ScanContext, fail_on: list[str], only: list[str] | None,
                 if isinstance(erro, ScannerSkip):
                     result.skipped.append(f"{nome} ({erro})")
                     log(f"{C.GRAY}[gate] {nome}: {T('pulado — {motivo}', motivo=erro)}{C.END}")
+                elif isinstance(erro, ScannerParcial):
+                    result.ran.append(nome)
+                    brutos.extend(erro.achados)
+                    result.failed.append(f"{nome} ({T('parcial: {motivo}', motivo=erro)})")
+                    log(f"{C.YELLOW}[gate] {nome}: "
+                        + T("{n} achado(s) ({s:.1f}s)", n=len(erro.achados), s=dur)
+                        + f" — {T('parcial: {motivo}', motivo=erro)}{C.END}")
                 elif isinstance(erro, subprocess.TimeoutExpired):
                     result.failed.append(f"{nome} ({T('tempo esgotado: {s}s', s=ctx.timeout)})")
                     log(f"{C.YELLOW}[gate] {nome}: {T('tempo esgotado ({s}s)', s=ctx.timeout)}{C.END}")
@@ -3422,6 +3776,7 @@ def run_gate(ctx: ScanContext, fail_on: list[str], only: list[str] | None,
                         + T("{n} achado(s) ({s:.1f}s)", n=len(achados or []), s=dur) + C.END)
     # ordem estável na lista de scanners
     result.ran.sort(key=lambda n: list(SCANNERS).index(n))
+    result.nada_rodou = not result.ran
 
     # Caminhos padronizados (relativos à raiz do projeto)
     root_abs = Path(ctx.root).resolve()
@@ -3501,8 +3856,27 @@ def count_by_severity(findings: list[Finding]) -> dict[str, int]:
     return contagem
 
 
-def _resultado(passou: bool) -> str:
-    return T("PASSOU") if passou else T("REPROVOU")
+def _resultado(result: GateResult) -> str:
+    if result.incompleto():
+        return T("INCOMPLETO")
+    return T("PASSOU") if result.passed else T("REPROVOU")
+
+
+def _icone(result: GateResult) -> str:
+    return "⚠" if result.incompleto() else ("✔" if result.passed else "✘")
+
+
+def _texto_incompleto(result: GateResult, curto: bool = False) -> str:
+    """Por que o resultado não vale como aprovado."""
+    if result.nada_rodou:
+        txt = T("nenhum scanner terminou: nada foi conferido.")
+    else:
+        txt = T("nada bloqueante no que foi conferido, mas faltou uma parte.")
+    if result.failed:
+        nomes = [x.split(" (", 1)[0] for x in result.failed] if curto else result.failed
+        txt += " " + T("Com erro ou parcial: {lista}. Use --strict para reprovar nesse caso.",
+                       lista=", ".join(nomes))
+    return txt
 
 
 def _avisos_por_estado(result: GateResult) -> tuple[list[dict], list[dict]]:
@@ -3608,10 +3982,10 @@ def print_report(result: GateResult, fail_on: list[str]) -> None:
     rotulo = T("RESULTADO:")
     passou = f"{C.GREEN}{C.BOLD}✔ {T('PASSOU')}{C.END}"
     reprovou = f"{C.RED}{C.BOLD}✘ {T('REPROVOU')}{C.END}"
-    if result.passed and result.failed:
-        print(f"{rotulo} {passou} — {C.YELLOW}"
-              + T("mas incompleto: {n} scanner(s) com erro ({lista}). Use --strict para "
-                  "reprovar nesse caso.", n=len(result.failed), lista=", ".join(result.failed))
+    if result.incompleto():
+        # sem --quiet, o motivo de cada scanner já apareceu na linha "Com erro"
+        print(f"{rotulo} {C.YELLOW}{C.BOLD}⚠ {T('INCOMPLETO')}{C.END} — {C.YELLOW}"
+              + _texto_incompleto(result, curto=not _QUIET)
               + C.END + (f"  [{resumo}]" if _QUIET else ""))
     elif result.passed:
         print(f"{rotulo} {passou} — " + T("pode seguir pro próximo passo.")
@@ -3677,6 +4051,7 @@ def to_dict(result: GateResult) -> dict:
         "data": result.timestamp,
         "resultado": "PASSOU" if result.passed else "REPROVOU",
         "result": "PASSED" if result.passed else "FAILED",
+        "incompleto": result.incompleto(),
         "idioma": _LANG,
         "modo": result.changed_info or "projeto completo",
         "politica_reprova": result.fail_on,
@@ -3702,7 +4077,9 @@ def to_dict(result: GateResult) -> dict:
 
 def to_markdown(result: GateResult) -> str:
     c = count_by_severity(result.findings)
-    status = ("✔ " if result.passed else "✘ ") + _resultado(result.passed)
+    status = f"{_icone(result)} {_resultado(result)}"
+    if result.incompleto():
+        status += " — " + _texto_incompleto(result, curto=True)
     linhas = [
         T("# Relatório do Security Gate"),
         "",
@@ -3768,6 +4145,8 @@ def to_markdown(result: GateResult) -> str:
         if deps:
             linhas += ["", T("## Dependências vulneráveis (resumo)"), ""]
             linhas += [f"- {_resumo_dep_texto(p)}" for p in deps]
+    elif result.nada_rodou:
+        linhas.append(T("_Nada foi conferido._"))
     else:
         linhas.append(T("_Nenhum achado novo._") if result.baseline_file else T("_Nenhum achado._"))
     return "\n".join(linhas) + "\n"
@@ -3780,6 +4159,10 @@ def to_ai_prompt(result: GateResult, rerun_cmd: str = "") -> str:
     avisos = [f for f in result.findings if f.severity.upper() not in gatilho]
     rerun_cmd = rerun_cmd or f'python security_gate.py "{result.target}"'
 
+    if result.incompleto():
+        return (T("O security gate ficou INCOMPLETO: {motivo}", motivo=_texto_incompleto(result))
+                + "\n" + T("Não altere o código por causa disso: resolva o erro do scanner e "
+                           "rode de novo.") + "\n")
     if result.passed:
         return (T("O security gate PASSOU. Não há problemas bloqueantes.") + "\n"
                 + (T("Há {n} aviso(s) não bloqueante(s) que podem ser revisados depois.",
@@ -3990,6 +4373,7 @@ h2{font-size:15px;margin:0 0 12px}
 .verdict .ico{width:40px;height:40px;border-radius:50%;display:grid;place-items:center;
 color:#fff;font-size:22px;flex:none}
 .verdict.pass .ico{background:var(--good)} .verdict.fail .ico{background:var(--crit)}
+.verdict.part .ico{background:var(--med);color:#191919}
 .verdict small{display:block;font-weight:400;font-size:13px;color:var(--ink2)}
 .tiles{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:12px;margin-top:16px}
 .tile{background:var(--surface);border:1px solid var(--ring);border-radius:12px;padding:14px 16px}
@@ -4106,8 +4490,10 @@ def to_html(result: GateResult) -> str:
     bloqueantes = sum(1 for f in result.findings if f.severity.upper() in gatilho)
     ok = result.passed
 
-    titulo_v = _resultado(ok)
-    if ok:
+    titulo_v = _resultado(result)
+    if result.incompleto():
+        sub_v = _texto_incompleto(result, curto=True)
+    elif ok:
         sub_v = T("Nenhum problema bloqueante. Pode seguir para o próximo passo.")
     elif result.strict_failed and not bloqueantes:
         sub_v = T("Modo estrito: um ou mais scanners não conseguiram rodar.")
@@ -4199,7 +4585,9 @@ def to_html(result: GateResult) -> str:
             f'<div class="sub">{e(f.tool)}</div></div>'
             f'<div><div class="msg">{e(f.message)}{regra}{bloq}</div>{loc}{fix}</div></div>')
 
-    if result.findings:
+    if result.nada_rodou and not result.findings:
+        lista = f'<div class="empty">{e(T("Nada foi conferido."))}</div>'
+    elif result.findings:
         lista = (f'<div class="filters">{chips}'
                  f'<select id="ftool" aria-label="{e(T("Filtrar por scanner"))}">'
                  f'<option value="">{e(T("Todos os scanners"))}</option>{opc}</select>'
@@ -4213,17 +4601,18 @@ def to_html(result: GateResult) -> str:
                  + "".join(itens)
                  + f'<div id="fvazio" class="empty" hidden>{e(T("Nenhum achado com esses filtros."))}</div>')
     else:
-        lista = (f'<div class="empty">{e(T("Nenhum achado novo."))} ✔</div>' if result.baseline_file
-                 else f'<div class="empty">{e(T("Nenhum achado."))} ✔</div>')
+        visto = "" if result.incompleto() else " ✔"
+        lista = (f'<div class="empty">{e(T("Nenhum achado novo."))}{visto}</div>' if result.baseline_file
+                 else f'<div class="empty">{e(T("Nenhum achado."))}{visto}</div>')
 
     aviso_falha = ""
-    if result.failed and not result.strict:
+    if result.failed and not result.strict and not result.incompleto():
         aviso_falha = ('<div class="warn">⚠ ' + e(T(
             "Alguns scanners não conseguiram rodar — o resultado pode estar incompleto. "
             "Use --strict para reprovar nesses casos.")) + '</div>')
 
-    classe = "pass" if ok else "fail"
-    icone = "✔" if ok else "✘"
+    classe = "part" if result.incompleto() else ("pass" if ok else "fail")
+    icone = _icone(result)
     idioma = "en" if _LANG == "en" else "pt-BR"
     return f"""<!DOCTYPE html>
 <html lang="{idioma}">
@@ -5042,6 +5431,19 @@ def _self_test_body() -> int:
     assert [f.line for f in sem] == [2], sem
     ok("30: menos alarme falso: SG033 com texto fixo, examples/ só avisa, bcrypt em comentário")
 
+    # --- resultado INCOMPLETO e view do Supabase sem security_invoker ------- #
+    res = GateResult(failed=["semgrep (erro)"], nada_rodou=True)
+    assert res.incompleto() and "INCOMPLETO" in to_markdown(res) and "PASSOU" not in to_html(res)
+    with tempfile.TemporaryDirectory() as d:
+        t = Path(d)
+        (t / "001.sql").write_text(
+            "create table n (id int);\nalter table n enable row level security;\n"
+            "create view a as select * from n;\ncreate view b as select * from n;\n", encoding="utf-8")
+        (t / "002.sql").write_text("alter view a set (security_invoker = true);\n", encoding="utf-8")
+        achados = run_custom(ScanContext(root=str(t)))
+        assert [(f.rule, f.line) for f in achados] == [("SG056", 4)], achados
+    ok("31: scanner com erro vira INCOMPLETO; view sem security_invoker (SG056)")
+
     print(f"\n{C.GREEN}Todos os testes passaram.{C.END}")
     return 0
 
@@ -5054,6 +5456,21 @@ _EN: dict[str, str] = {
     # --- resultado e relatório no terminal ---------------------------------- #
     "RESULTADO:": "RESULT:",
     "PASSOU": "PASSED",
+    "View do Supabase sem security_invoker (passa por cima do RLS)":
+        "Supabase view without security_invoker (bypasses RLS)",
+    "View '{view}' sem security_invoker: ela lê as tabelas como dona e passa por cima do RLS "
+    "(quem tem a chave anon pode ver todas as linhas)":
+        "View '{view}' without security_invoker: it reads the tables as their owner and bypasses "
+        "RLS (anyone with the anon key may see every row)",
+    " [a view já filtra pelo usuário logado: confira]":
+        " [the view already filters by the logged-in user: check it]",
+    "Crie com: create view {view} with (security_invoker = true) as ... ou rode: alter view "
+    "{view} set (security_invoker = true); (Postgres 15 ou mais novo; um create or replace view "
+    "sem a opção desliga de novo). Se ela é pública de propósito, marque: -- gate: ignore SG056":
+        "Create it with: create view {view} with (security_invoker = true) as ... or run: alter "
+        "view {view} set (security_invoker = true); (Postgres 15 or newer; a create or replace "
+        "view without the option turns it off again). If it is public on purpose, mark it: "
+        "-- gate: ignore SG056",
     "REPROVOU": "FAILED",
     "RELATÓRIO DO SECURITY GATE": "SECURITY GATE REPORT",
     "Modo: {modo}": "Mode: {modo}",
@@ -5087,8 +5504,18 @@ _EN: dict[str, str] = {
     "Tempo total: {s:.1f}s": "Total time: {s:.1f}s",
     "também apontado por: {lista}": "also reported by: {lista}",
     "Dependências vulneráveis (resumo):": "Vulnerable dependencies (summary):",
-    "mas incompleto: {n} scanner(s) com erro ({lista}). Use --strict para reprovar nesse caso.":
-        "but incomplete: {n} scanner(s) failed to run ({lista}). Use --strict to fail in this case.",
+    "INCOMPLETO": "INCOMPLETE",
+    "nenhum scanner terminou: nada foi conferido.": "no scanner finished: nothing was checked.",
+    "nada bloqueante no que foi conferido, mas faltou uma parte.":
+        "nothing blocking in what was checked, but part of it is missing.",
+    "Com erro ou parcial: {lista}. Use --strict para reprovar nesse caso.":
+        "Failed or partial: {lista}. Use --strict to fail in this case.",
+    "parcial: {motivo}": "partial: {motivo}",
+    "Nada foi conferido.": "Nothing was checked.",
+    "_Nada foi conferido._": "_Nothing was checked._",
+    "O security gate ficou INCOMPLETO: {motivo}": "The security gate is INCOMPLETE: {motivo}",
+    "Não altere o código por causa disso: resolva o erro do scanner e rode de novo.":
+        "Don't change the code because of this: fix the scanner error and run it again.",
     "pode seguir pro próximo passo.": "good to go to the next step.",
     " (modo estrito: scanner com erro)": " (strict mode: scanner error)",
     "rode sem --quiet para ver os detalhes.": "run without --quiet to see the details.",
@@ -5236,10 +5663,27 @@ _EN: dict[str, str] = {
     "nenhum arquivo de dependências no projeto": "no dependency file in the project",
     "sem saída": "no output",
     "nenhum arquivo mudou": "no file changed",
-    " — o requirements.txt tem versões que não instalam juntas; o pip-audit precisa instalar "
-    "para auditar (o osv-scanner audita sem instalar)":
-        " — requirements.txt has versions that cannot be installed together; pip-audit needs to "
-        "install them to audit (osv-scanner audits without installing)",
+    "não deu para descobrir as versões a tempo ({s}s), o que costuma ser biblioteca que não "
+    "combina com outra (teste: pip install --dry-run)":
+        "could not resolve the versions in time ({s}s), usually a library that conflicts with "
+        "another (try: pip install --dry-run)",
+    "{arquivo} tem versões que não instalam juntas":
+        "{arquivo} has versions that cannot be installed together",
+    "(item por link ou pasta)": "(link or folder item)",
+    " e mais {n}": " and {n} more",
+    "; nenhuma biblioteca tem versão exata (==) para conferir separado":
+        "; no library has an exact version (==) to check separately",
+    "; a consulta só das versões exatas também falhou":
+        "; checking only the exact versions failed too",
+    "; conferi só as {n} com versão exata (==)": "; checked only the {n} with an exact version (==)",
+    "; sem conferir: {lista}": "; not checked: {lista}",
+    "; as indiretas também ficaram de fora": "; transitive ones were left out too",
+    "não deu para descobrir as dependências indiretas a tempo ({s}s)":
+        "could not resolve the transitive dependencies in time ({s}s)",
+    "; conferi só o que está escrito nos arquivos (em 'lib>=1.0', a versão 1.0) e as indiretas "
+    "ficaram sem conferir":
+        "; checked only what is written in the files (for 'lib>=1.0', version 1.0); transitive "
+        "ones were not checked",
     "o modo --changed precisa do git instalado.": "--changed mode needs git installed.",
     "'{pasta}' não é um repositório git (rode 'git init' ou use sem --changed).":
         "'{pasta}' is not a git repository (run 'git init' or don't use --changed).",
