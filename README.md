@@ -589,8 +589,8 @@ sobrescreve nada que já exista). A cada push e pull request a Action:
 5. marca o check como ❌ se o gate reprovar.
 
 `@v5` sempre aponta para a última versão 5.x: correções chegam sozinhas, sem
-mudança que quebre. Para travar numa versão exata, use `@v5.18.0`; para o
-máximo de segurança, o hash do commit (`@<sha>  # v5.18.0`).
+mudança que quebre. Para travar numa versão exata, use `@v5.19.0`; para o
+máximo de segurança, o hash do commit (`@<sha>  # v5.19.0`).
 
 | Entrada | Padrão | O que faz |
 |---|---|---|
@@ -633,7 +633,7 @@ bloqueia se reprovar. No seu projeto, crie o `.pre-commit-config.yaml`:
 ```yaml
 repos:
   - repo: https://github.com/vitorricardinho-del/security-gate
-    rev: v5.18.0
+    rev: v5.19.0
     hooks:
       - id: security-gate
 ```
