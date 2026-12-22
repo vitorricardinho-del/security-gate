@@ -49,10 +49,10 @@ sai com **0**.
 
 - **6 scanners num comando só**: regras próprias + bandit, semgrep, pip-audit,
   osv-scanner e gitleaks. Usa os que estiverem instalados e pula o resto.
-- **56 regras próprias** para Flask, Supabase, Node/Express, front-end
+- **58 regras próprias** para Flask, Supabase, Node/Express, front-end
   (React, Vue, Svelte, Angular), Docker e GitHub Actions, cada uma com dica de
   correção e classificada por **CWE** e **OWASP Top 10**.
-- **17 regras de fluxo de dado (taint)** no semgrep: seguem o dado da
+- **18 regras de fluxo de dado (taint)** no semgrep: seguem o dado da
   requisição até SQL, shell, arquivo, URL, template...
 - **Dependências priorizadas pela exploração real**: CVE no catálogo **KEV** da
   CISA vira CRITICAL e **EPSS** alto vira HIGH.
@@ -284,8 +284,9 @@ proteção:
 
 - SG028: `CSRFProtect`, `FlaskForm` ou `SESSION_COOKIE_SAMESITE = 'Lax'`/`'Strict'`.
   APIs que usam token, e não sessão, não são acusadas.
-- SG029: `flask-limiter` no projeto um contador próprio de tentativas na
-  rota, ou responder **429** (na rota, numa função que ela chama, num decorator
+- SG029: `flask-limiter` valendo para a rota (`@limiter.limit`,
+  `default_limits` ou `RATELIMIT_DEFAULT`; só ter o pacote não basta), um
+  contador próprio de tentativas na rota, ou responder **429** (na rota, numa função que ela chama, num decorator
   ou num `before_request`), com qualquer nome.
 - SG030: `flask-talisman`, `after_request` ou `<meta>` de CSP no template.
 
@@ -297,7 +298,7 @@ proteção:
 | SG013 | CRITICAL | chave **service_role** do Supabase dentro do front-end |
 | SG023 | HIGH | `.sql`: `create table` sem `enable row level security` |
 | SG024 | HIGH | `.sql`: `disable row level security` |
-| SG025 | HIGH | `.sql`: policy `using (true)` para anon/public (MEDIUM se for só leitura ou só usuários logados alterando) |
+| SG025 | HIGH | `.sql`: policy `using (true)` para anon/public (MEDIUM se for só leitura ou só usuários logados alterando, inclusive com `auth.uid() is not null`) |
 | SG026 | MEDIUM | `.sql`: função `security definer` sem `set search_path` |
 | SG027 | MEDIUM | `.sql`: `grant` de insert/update/delete/all para `anon` ou `public` |
 | SG031 | MEDIUM | bucket do Storage **público** (SQL, `createBucket(..., { public: true })`, `create_bucket(...)`) |
@@ -305,6 +306,8 @@ proteção:
 | SG051 | HIGH / CRITICAL | ao vivo: o visitante **lê linhas** de uma tabela ([veja](#supabase-ao-vivo)) |
 | SG052 | MEDIUM | ao vivo: o visitante **lista os arquivos** de um bucket |
 | SG056 | HIGH | `.sql`: `create view` sem `with (security_invoker = true)`: a view **passa por cima do RLS** (MEDIUM se ela já filtra por `auth.uid()`) |
+| SG057 | HIGH | `.sql`: policy que decide por **`user_metadata`**, que o próprio usuário edita (use `app_metadata`) |
+| SG058 | MEDIUM | `.sql`: **view materializada** no schema `public`, que não tem RLS (HIGH se lê `auth.users`) |
 
 Sobre as migrações `.sql`:
 
@@ -365,7 +368,7 @@ Lê `Dockerfile` (também `Dockerfile.prod`, `*.dockerfile`, `Containerfile`),
 ### Fluxo de dado (taint) no semgrep
 
 As regras próprias leem linha por linha. Com o semgrep instalado, o gate
-também passa a ele **17 regras de fluxo de dado**: elas seguem o que vem da
+também passa a ele **18 regras de fluxo de dado**: elas seguem o que vem da
 requisição (`request.args`, `request.form`, `req.query`, `req.body`,
 parâmetro da rota...) por variáveis e concatenações até um ponto perigoso:
 
@@ -424,6 +427,9 @@ no CI.
   `.svelte-kit`, `.output`, `.vercel`, `.turbo`, `coverage`, virtualenvs) são
   ignoradas.
 - **Em Python, docstrings e comentários não contam.**
+- **Variável chamada `sh` não é a biblioteca `sh`.** As regras `python.sh.*` do
+  semgrep só contam quando o arquivo importa essa biblioteca (ou quando não dá
+  para ter certeza).
 
 Regras de **segredo vazado** são a exceção a tudo isso: continuam olhando
 comentários, testes e exemplos. Uma chave num comentário vazou do mesmo jeito.
@@ -589,8 +595,8 @@ sobrescreve nada que já exista). A cada push e pull request a Action:
 5. marca o check como ❌ se o gate reprovar.
 
 `@v5` sempre aponta para a última versão 5.x: correções chegam sozinhas, sem
-mudança que quebre. Para travar numa versão exata, use `@v5.19.0`; para o
-máximo de segurança, o hash do commit (`@<sha>  # v5.19.0`).
+mudança que quebre. Para travar numa versão exata, use `@v5.20.0`; para o
+máximo de segurança, o hash do commit (`@<sha>  # v5.20.0`).
 
 | Entrada | Padrão | O que faz |
 |---|---|---|
@@ -633,7 +639,7 @@ bloqueia se reprovar. No seu projeto, crie o `.pre-commit-config.yaml`:
 ```yaml
 repos:
   - repo: https://github.com/vitorricardinho-del/security-gate
-    rev: v5.19.0
+    rev: v5.20.0
     hooks:
       - id: security-gate
 ```

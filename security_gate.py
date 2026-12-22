@@ -53,6 +53,7 @@ Opções da linha de comando sempre têm prioridade sobre o security_gate.toml.
 """
 
 import argparse
+import ast
 import base64
 import contextlib
 import hashlib
@@ -72,10 +73,11 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import asdict, dataclass, field
 from datetime import date, datetime
 from pathlib import Path
+from typing import NamedTuple
 from collections.abc import Callable
 from urllib.parse import quote
 
-__version__ = "5.19.0"
+__version__ = "5.20.0"
 
 # --------------------------------------------------------------------------- #
 # Saída em UTF-8 (evita erro de símbolos no terminal do Windows)
@@ -798,6 +800,8 @@ RULE_INFO.update({
     "SG051": ("HIGH", "Supabase ao vivo: visitante (chave anon) lê a tabela (CRITICAL se tem dado sensível)"),
     "SG052": ("MEDIUM", "Supabase ao vivo: visitante (chave anon) lista os arquivos do bucket"),
     "SG056": ("HIGH", "View do Supabase sem security_invoker (passa por cima do RLS)"),
+    "SG057": ("HIGH", "Policy do RLS baseada em user_metadata (o usuário edita)"),
+    "SG058": ("MEDIUM", "View materializada do Supabase aberta para a chave anon (não tem RLS)"),
 })
 
 # Classificação padrão de cada regra própria: CWE (MITRE) e OWASP Top 10 2021.
@@ -871,6 +875,8 @@ RULE_CWE: dict[str, tuple[str, str]] = {
     "SG054": ("CWE-79", "A03:2021"),
     "SG055": ("CWE-798", "A07:2021"),
     "SG056": ("CWE-863", "A01:2021"),   # autorização incorreta: view ignora o RLS
+    "SG057": ("CWE-863", "A01:2021"),
+    "SG058": ("CWE-863", "A01:2021"),
 }
 # OWASP para quem só traz a CWE (regras de fluxo, bandit, semgrep)
 CWE_OWASP = {cwe: owasp for cwe, owasp in RULE_CWE.values()}
@@ -1458,9 +1464,21 @@ SQL_CREATE_VIEW_RE = re.compile(
     r"^create\s+(?:or\s+replace\s+)?(?:(?:global\s+|local\s+)?(temp|temporary)\s+)?"
     r"(?:recursive\s+)?view\s+" + _SQL_NOME + r"\s*(?:\([^)]*\)\s*)?"
     r"(?:with\s*\(([^)]*)\)\s*)?as\b(.*)$")
+SQL_CREATE_MATVIEW_RE = re.compile(
+    r"^create\s+materialized\s+view\s+(?:if\s+not\s+exists\s+)?" + _SQL_NOME + r"(.*)$")
+SQL_VIEW_SCHEMA_RE = re.compile(
+    r"^alter\s+(?:materialized\s+)?view\s+(?:if\s+exists\s+)?" + _SQL_NOME
+    + r"\s+set\s+schema\s+(?!public\b)")
+# dados que o próprio usuário edita (supabase.auth.updateUser): não servem para permissão
+SQL_USER_METADATA_RE = re.compile(r"\b(raw_)?user_meta_?data\b")
+# condição que só pergunta "está logado?", escrita de outro jeito que não (true)
+SQL_SO_LOGADO_RE = re.compile(
+    r"\(*\s*(?:(?:\(\s*select\s+)?auth\.uid\(\s*\)(?:\s+as\s+\w+)?\s*\)?\s+is\s+not\s+null"
+    r"|(?:\(\s*select\s+)?auth\.role\(\s*\)(?:\s+as\s+\w+)?\s*\)?\s*=\s*'authenticated'(?:::text)?)"
+    r"\s*\)*")
 SQL_ALTER_VIEW_RE = re.compile(
     r"^alter\s+view\s+(?:if\s+exists\s+)?" + _SQL_NOME + r"\s+(set|reset)\s*\(([^)]*)\)")
-SQL_DROP_VIEW_RE = re.compile(r"^drop\s+view\s+(?:if\s+exists\s+)?(.+?)(?:\s+(?:cascade|restrict))?$")
+SQL_DROP_VIEW_RE = re.compile(r"^drop\s+(?:materialized\s+)?view\s+(?:if\s+exists\s+)?(.+?)(?:\s+(?:cascade|restrict))?$")
 SQL_ACESSO_VIEW_RE = re.compile(
     r"^(grant|revoke)\s+(.+?)\s+on\s+(?:table\s+)?(.+?)\s+(?:to|from)\s+(.+)$")
 SQL_INVOKER_RE = re.compile(r"\bsecurity_invoker\b(?:\s*=\s*'?(\w+)'?)?")
@@ -1590,40 +1608,75 @@ def _sql_invoker(opcoes: str | None) -> bool | None:
     return None if not m else (m.group(1) or "true") in ("true", "on", "1", "yes")
 
 
+def _le_auth_users(consulta: str) -> bool:
+    return re.search(r'\bauth"?\."?users\b', consulta) is not None
+
+
+def _sql_condicao(resto: str, parte: str) -> str:
+    """O texto dentro de using (...) ou with check (...), com os parênteses contados."""
+    m = re.search(r"\b" + parte.replace(" ", r"\s+") + r"\s*\(", resto)
+    if not m:
+        return ""
+    nivel = 1
+    for i in range(m.end(), len(resto)):
+        nivel += {"(": 1, ")": -1}.get(resto[i], 0)
+        if nivel == 0:
+            return resto[m.end():i].strip()
+    return ""
+
+
 def _sql_nomes(lista: str) -> list[tuple[str, str]]:
     achados = (re.fullmatch(_SQL_NOME, x.strip()) for x in lista.split(","))
     return [_sql_nome(m.group(1), m.group(2)) for m in achados if m]
 
 
-def _sql_views_abertas(arquivos: list[tuple[str, str]]) -> dict[tuple[str, int], tuple[str, bool]]:
+class ViewAberta(NamedTuple):
+    nome: str
+    filtra: bool         # já filtra pelo usuário logado (auth.uid())
+    materializada: bool
+    usuarios: bool       # lê auth.users (e-mail, telefone...)
+
+
+def _sql_views_abertas(arquivos: list[tuple[str, str]]) -> dict[tuple[str, int], ViewAberta]:
     """
-    Views que leem as tabelas com o poder de quem as criou, passando por cima do
-    RLS: {(arquivo, linha): (nome, filtra pelo usuário logado?)}.
+    Views que mostram dados sem respeitar o RLS, por (arquivo, linha): as comuns
+    sem security_invoker (leem como dona) e as materializadas (não têm RLS).
 
     O 'alter view ... set (security_invoker = true)' pode estar em outro arquivo.
     A ordem importa: um 'create or replace view' sem a opção apaga a que já
     existia. Entre arquivos, a ordem só é conhecida em migrações numeradas da
     mesma pasta; nos outros casos o alter vale onde estiver.
     """
-    # (arquivo, posição, linha, protege?, é drop?, filtra pelo usuário?)
-    eventos: dict[tuple[str, str], list[tuple[str, int, int, bool, bool, bool]]] = {}
+    # (arquivo, posição, linha, protege?, é drop?, view aberta)
+    eventos: dict[tuple[str, str], list[tuple[str, int, int, bool, bool, ViewAberta | None]]] = {}
     fechadas: dict[tuple[str, str], set[str]] = {}
     abertas: set[tuple[str, str]] = set()
     for rel, texto in arquivos:
         for pos, (linha, cmd) in enumerate(_sql_comandos(texto)):
             if m := SQL_CREATE_VIEW_RE.match(cmd):
                 if not m.group(1):
-                    filtra = re.search(r"\bauth\.(uid|jwt)\s*\(", m.group(5)) is not None
-                    eventos.setdefault(_sql_nome(m.group(2), m.group(3)), []).append(
-                        (rel, pos, linha, bool(_sql_invoker(m.group(4))), False, filtra))
+                    nome = _sql_nome(m.group(2), m.group(3))
+                    view = ViewAberta(nome[1],
+                                      re.search(r"\bauth\.(uid|jwt)\s*\(", m.group(5)) is not None,
+                                      False, _le_auth_users(m.group(5)))
+                    eventos.setdefault(nome, []).append(
+                        (rel, pos, linha, bool(_sql_invoker(m.group(4))), False, view))
+            elif m := SQL_CREATE_MATVIEW_RE.match(cmd):
+                nome = _sql_nome(m.group(1), m.group(2))
+                view = ViewAberta(nome[1], False, True, _le_auth_users(m.group(3)))
+                eventos.setdefault(nome, []).append((rel, pos, linha, False, False, view))
+            elif m := SQL_VIEW_SCHEMA_RE.match(cmd):
+                eventos.setdefault(_sql_nome(m.group(1), m.group(2)), []).append(
+                    (rel, pos, linha, True, False, None))
             elif m := SQL_ALTER_VIEW_RE.match(cmd):
                 valor = _sql_invoker(m.group(4))
                 if valor is not None:
                     eventos.setdefault(_sql_nome(m.group(1), m.group(2)), []).append(
-                        (rel, pos, linha, valor and m.group(3) == "set", False, False))
+                        (rel, pos, linha, valor and m.group(3) == "set", False,
+                         ViewAberta(_sql_nome(m.group(1), m.group(2))[1], False, False, False)))
             elif m := SQL_DROP_VIEW_RE.match(cmd):
                 for nome in _sql_nomes(m.group(1)):
-                    eventos.setdefault(nome, []).append((rel, pos, linha, True, True, False))
+                    eventos.setdefault(nome, []).append((rel, pos, linha, True, True, None))
             elif m := SQL_ACESSO_VIEW_RE.match(cmd):
                 papeis = {p.strip().strip('"') for p in m.group(4).split(",")}
                 le = re.search(r"\b(all|select)\b", m.group(2))
@@ -1658,7 +1711,7 @@ def _sql_views_abertas(arquivos: list[tuple[str, str]]) -> dict[tuple[str, int],
             corrigida = any(o[3] and (depois(o, ev) or (depois(o, ev) is None and not o[4]))
                             for o in lista)
             if not corrigida:
-                saida[(ev[0], ev[2])] = (nome[1], ev[5])
+                saida[(ev[0], ev[2])] = ev[5]
     return saida
 
 
@@ -1693,7 +1746,7 @@ def _sql_papeis(resto: str) -> set[str]:
 
 def _check_sql(texto: str, rel: str, rls_ligado: set[tuple[str, str]],
                supabase: bool = True,
-               views: dict[tuple[str, int], tuple[str, bool]] | None = None) -> list[Finding]:
+               views: dict[tuple[str, int], ViewAberta] | None = None) -> list[Finding]:
     achados: list[Finding] = []
 
     def add(regra: str, linha: int, msg: str, fix: str, sev: str | None = None):
@@ -1702,17 +1755,30 @@ def _check_sql(texto: str, rel: str, rls_ligado: set[tuple[str, str]],
                                    rule=regra, message=msg, file=rel, line=linha, fix=fix))
 
     if supabase:
-        for (arquivo, linha), (view, filtra) in (views or {}).items():
-            if arquivo == rel:
+        for (arquivo, linha), v in (views or {}).items():
+            if arquivo != rel:
+                continue
+            usuarios = (M(" [lê auth.users: mostra e-mail e telefone dos usuários]") if v.usuarios
+                        else "")
+            if v.materializada:
+                add("SG058", linha,
+                    M("View materializada '{view}' no schema public: ela não tem RLS, e quem tem a "
+                      "chave anon pode ler tudo o que está nela", view=v.nome) + usuarios,
+                    M("Tire o acesso: revoke all on {view} from anon, authenticated; ou mude para um "
+                      "schema privado: alter materialized view {view} set schema private; Se ela é "
+                      "pública de propósito, marque: -- gate: ignore SG058", view=v.nome),
+                    sev="HIGH" if v.usuarios else None)
+            else:
                 add("SG056", linha,
                     M("View '{view}' sem security_invoker: ela lê as tabelas como dona e passa "
-                      "por cima do RLS (quem tem a chave anon pode ver todas as linhas)", view=view)
-                    + (M(" [a view já filtra pelo usuário logado: confira]") if filtra else ""),
+                      "por cima do RLS (quem tem a chave anon pode ver todas as linhas)", view=v.nome)
+                    + usuarios
+                    + (M(" [a view já filtra pelo usuário logado: confira]") if v.filtra else ""),
                     M("Crie com: create view {view} with (security_invoker = true) as ... ou rode: "
                       "alter view {view} set (security_invoker = true); (Postgres 15 ou mais novo; "
                       "um create or replace view sem a opção desliga de novo). Se ela é pública de "
-                      "propósito, marque: -- gate: ignore SG056", view=view),
-                    sev="MEDIUM" if filtra else None)
+                      "propósito, marque: -- gate: ignore SG056", view=v.nome),
+                    sev="MEDIUM" if v.filtra else None)
 
     vistas: set[tuple[str, str]] = set()
     for linha, cmd in _sql_comandos(texto):
@@ -1742,13 +1808,29 @@ def _check_sql(texto: str, rel: str, rls_ligado: set[tuple[str, str]],
         m = SQL_POLICY_RE.match(cmd)
         if m:
             resto = m.group(3)
+            tabela = _sql_nome(m.group(1), m.group(2))[1]
+            if SQL_USER_METADATA_RE.search(resto):
+                add("SG057", linha,
+                    M("Policy em '{tabela}' decide a permissão por user_metadata, que o próprio "
+                      "usuário pode editar (ele se dá o acesso que quiser)", tabela=tabela),
+                    "Guarde o papel em app_metadata (só o servidor altera) ou numa tabela de perfis "
+                    "protegida por RLS.")
             aberta = re.search(r"\b(using|with\s+check)\s*\(\s*true\s*\)", resto)
-            if not aberta:
-                continue
             cm = re.search(r"\bfor\s+(all|select|insert|update|delete)\b", resto)
             comando = cm.group(1) if cm else "all"
+            if not aberta:
+                # "está logado?" libera para todos os logados, igual a 'to authenticated (true)'.
+                # Ler é comum e intencional; policy restritiva só aperta as outras.
+                condicao = _sql_condicao(resto, "with check" if comando == "insert" else "using")
+                if (comando in SQL_ESCRITA and SQL_SO_LOGADO_RE.fullmatch(condicao)
+                        and not re.search(r"\bas\s+restrictive\b", resto)):
+                    add("SG025", linha,
+                        M("Policy em '{tabela}' deixa qualquer usuário logado alterar ({comando}) "
+                          "os dados de TODOS", tabela=tabela, comando=comando),
+                        "Limite ao dono da linha: using (auth.uid() = user_id) with check "
+                        "(auth.uid() = user_id).", sev="MEDIUM")
+                continue
             papeis = _sql_papeis(resto)
-            tabela = _sql_nome(m.group(1), m.group(2))[1]
             escreve = comando in SQL_ESCRITA
             if papeis & {"anon", "public"}:
                 if escreve:
@@ -1812,9 +1894,21 @@ LOGIN_ROTA_RE = re.compile(r"(?i)log_?in|sign_?in|entrar|logon|autentic|authenti
 SESSAO_RE = re.compile(r"\bsession\[|\bsession\.(get|pop)\(|flask_login|login_user\(")
 CSRF_RE = re.compile(r"CSRFProtect|csrf\.init_app|FlaskForm|SeaSurf|csrf_token|X-CSRF"
                      r"""|SESSION_COOKIE_SAMESITE['"]?\]?\s*[=:]\s*['"](?i:lax|strict)""")
-LIMITE_PROJETO_RE = re.compile(r"flask_limiter|\bLimiter\(|limiter\.limit|ratelimit", re.I)
-LIMITE_ROTA_RE = re.compile(r"(?i)tentativa|attempt|rate.?limit|bloque|lockout|too.?many"
-                            r"|throttl")
+# limite que vale para TODAS as rotas (Flask-Limiter com padrão). Ter o Limiter no
+# projeto não basta: sem padrão, só as rotas marcadas com @limiter.limit têm limite.
+LIMITE_PADRAO_RE = re.compile(r"\b(default_limits|application_limits)\s*=\s*(?!None\b|\[\s*\])"
+                              r"|\bRATELIMIT_(DEFAULT|APPLICATION)\b")
+LIMITE_DECORATOR_RE = re.compile(r"@(\w+\.)+(shared_)?limit\(|@\w*limiter\b(?!\.exempt)", re.I)
+# limiter.limit("5/minute")(login)  ou  (auth_bp)  ou  (app.view_functions["login"])
+LIMITE_APLICADO_RE = re.compile(r"\.(?:shared_)?limit\([^\n]*?\)\s*\(([^\n]*)\)")
+LIMITE_NOMEADO_RE = re.compile(r"(?m)^\s*(\w+)\s*=\s*[\w.]+\.(?:shared_)?limit\(\s*['\"f]")
+# "bloqueado" sozinho (user.bloqueado) é o estado da conta, não um limite: só vale
+# função que recebe algo, lista de bloqueios ou prazo (bloqueado_ate).
+LIMITE_ROTA_RE = re.compile(r"(?i)tentativa|attempt|rate.?limit|lockout|too.?many|throttl"
+                            r"|\blimiter\.(check|hit|test)\(|\.limit\(\s*['\"]"
+                            r"|(?<![\w.])\w*bloque\w*\(|\w*bloque\w*\([^)\s]"
+                            r"|\bbloqueios\b|\bbloqueio_\w|\bbloque\w*\[|\bin\s+\w*bloque"
+                            r"|(bloque\w*|block\w*|lock\w*)_(ate|until)\b")
 # responde 429 (Too Many Requests): é limite, seja qual for o nome da função.
 # Só conta quem DEVOLVE 429; comparar o status de outra API (== 429) não conta.
 RESPONDE_429_RE = re.compile(r"\babort\(\s*429\b|\breturn\b[^\n]*,\s*429\b|\)\s*,\s*429\s*$"
@@ -1916,6 +2010,9 @@ def _check_flask_project(pys: list[tuple[str, str]], outros: str) -> list[Findin
     logins: list[tuple[str, int, str]] = []
     funcoes_429, limite_geral = _limites_do_projeto(pys)
     modulos = {Path(rel).stem for rel, _ in pys}
+    limite_padrao = LIMITE_PADRAO_RE.search(tudo) is not None
+    aplicado_em = set(re.findall(r"\w+", " ".join(LIMITE_APLICADO_RE.findall(tudo))))
+    funcoes_429 |= set(LIMITE_NOMEADO_RE.findall(tudo))
     for rel, texto in pys:
         lines = texto.splitlines()
         if app_loc is None:
@@ -1933,7 +2030,15 @@ def _check_flask_project(pys: list[tuple[str, str]], outros: str) -> list[Findin
             # decorators sem o caminho da rota: '/login/bloqueado' não é limite
             trecho = corpo + "\n" + "\n".join(d for d in decorators.splitlines()
                                               if not ROUTE_RE.match(d))
-            limitado = (limite_geral or LIMITE_ROTA_RE.search(trecho)
+            acima = []  # @limiter.limit escrito acima do @app.route
+            while n - 2 - len(acima) >= 0 and lines[n - 2 - len(acima)].lstrip().startswith("@"):
+                acima.append(lines[n - 2 - len(acima)])
+            trecho += "\n" + "\n".join(acima)
+            donos = {nome, *re.findall(r"(?m)^\s*@(\w+)\.", decorators)} - {"app", "limiter"}
+            isento = re.search(r"@\w+\.exempt\b", trecho)
+            limitado = (limite_geral or (limite_padrao and not isento)
+                        or LIMITE_DECORATOR_RE.search(trecho) or donos & aplicado_em
+                        or LIMITE_ROTA_RE.search(trecho)
                         or RESPONDE_429_RE.search(corpo)
                         or _usa_funcao(trecho, funcoes_429, modulos))
             if eh_login and not limitado:
@@ -1958,13 +2063,12 @@ def _check_flask_project(pys: list[tuple[str, str]], outros: str) -> list[Findin
             "(e {{ csrf_token() }} nos formulários). Mínimo: "
             "app.config['SESSION_COOKIE_SAMESITE'] = 'Lax'.")
 
-    if not LIMITE_PROJETO_RE.search(tudo):
-        for rel, n, rota in logins:
-            add("SG029", rel, n,
-                M("Rota de login '{rota}' sem limite de tentativas (permite testar senhas "
-                  "sem parar)", rota=rota),
-                "pip install flask-limiter e: limiter = Limiter(get_remote_address, app=app); "
-                "@limiter.limit('5 per minute') na rota de login.")
+    for rel, n, rota in logins:
+        add("SG029", rel, n,
+            M("Rota de login '{rota}' sem limite de tentativas (permite testar senhas "
+              "sem parar)", rota=rota),
+            "pip install flask-limiter e: limiter = Limiter(get_remote_address, app=app); "
+            "@limiter.limit('5 per minute') na rota de login.")
 
     if app_loc and not CABECALHOS_RE.search(tudo) and not CABECALHOS_RE.search(outros):
         add("SG030", app_loc[0], app_loc[1],
@@ -2730,6 +2834,17 @@ _PY_FONTES = [
     ]},
 ]
 
+# só o que é texto: request.files["f"] é um arquivo aberto, não um caminho
+_PY_FONTES_TEXTO = [
+    {"patterns": [
+        {"pattern": "request.$A"},
+        _mv_regex("$A", r"^(args|form|values|json|cookies|headers|view_args|GET|POST|"
+                        r"COOKIES|META|query_params)$"),
+    ]},
+    {"pattern": "request.get_json(...)"},
+    _PY_FONTES[1],
+]
+
 _JS_FONTES = [
     # Express / Koa / Next: req.query, req.body, req.params, request.nextUrl...
     {"patterns": [
@@ -2747,7 +2862,7 @@ _JS_FONTES = [
 
 
 def _regra(rid: str, lang: str, sev: str, msg: str, fix: str, sinks: list[dict],
-           sanitizers: tuple[str, ...] = (), cwe: str = "") -> dict:
+           sanitizers: tuple[str, ...] = (), cwe: str = "", fontes: list | None = None) -> dict:
     regra = {
         "id": rid,
         "mode": "taint",
@@ -2755,7 +2870,7 @@ def _regra(rid: str, lang: str, sev: str, msg: str, fix: str, sinks: list[dict],
         "severity": sev,
         "message": msg,
         "metadata": {"fix": fix, "cwe": cwe, "source": "security-gate"},
-        "pattern-sources": _PY_FONTES if lang == "py" else _JS_FONTES,
+        "pattern-sources": fontes or (_PY_FONTES if lang == "py" else _JS_FONTES),
         "pattern-sinks": sinks,
     }
     if sanitizers:
@@ -2791,9 +2906,23 @@ TAINT_RULES: list[dict] = [
                   "os.remove($P)", "os.unlink($P)", "shutil.rmtree($P, ...)", foco="$P",
                   # arquivo em memória (BytesIO) não é caminho: send_file(io.BytesIO(dados))
                   extra=({"pattern-not": "$F(io.BytesIO(...), ...)"},
-                         {"pattern-not-inside": "$P = io.BytesIO(...)\n...\n"}))],
+                         {"pattern-not-inside": "$P = io.BytesIO(...)\n...\n"})),
+            # ... mas a mesma variável pode receber um caminho depois
+            _sink("open($P, ...)", "io.open($P, ...)", "flask.send_file($P, ...)",
+                  "send_file($P, ...)", foco="$P",
+                  extra=({"pattern-inside": "$P = io.BytesIO(...)\n...\n$P = $NOVO\n...\n"},
+                         _mv_regex("$NOVO", r"^(?!(\w+\.)?BytesIO\()")))],
            ("werkzeug.utils.secure_filename(...)", "secure_filename(...)", "os.path.basename(...)"),
            "CWE-22"),
+    _regra("sg-taint-py-xlsx-path", "py", "WARNING",
+           "Path traversal: dado da requisição decide qual planilha do servidor é aberta.",
+           "Use secure_filename(nome) dentro de uma pasta fixa, ou abra o arquivo enviado: "
+           "load_workbook(request.files[\"f\"]).",
+           [_sink("openpyxl.load_workbook($P, ...)", foco="$P",
+                  extra=({"pattern-not": "$F(io.BytesIO(...), ...)"},))],
+           ("werkzeug.utils.secure_filename(...)", "secure_filename(...)", "os.path.basename(...)",
+            "io.BytesIO(...)"),
+           "CWE-22", fontes=_PY_FONTES_TEXTO),
     _regra("sg-taint-py-ssrf", "py", "WARNING",
            "SSRF: dado da requisição decide a URL que o servidor acessa.",
            "Não aceite a URL inteira do usuário: use uma lista de domínios permitidos e bloqueie IPs internos.",
@@ -3017,6 +3146,34 @@ def _semgrep_linha_comentada(r: dict) -> bool:
     return bool(primeira) and _is_comment(primeira, ext)
 
 
+def _pode_usar_lib_sh(caminho: str) -> bool:
+    """O arquivo Python pode estar usando a biblioteca `sh` (comandos do sistema)?
+    Só responde False com certeza: na dúvida (arquivo ilegível, erro de sintaxe,
+    `import *`, importação dinâmica) devolve True e o achado continua."""
+    try:
+        arvore = ast.parse(Path(caminho).read_bytes())
+    except (OSError, SyntaxError, ValueError, RecursionError, MemoryError):
+        return True
+    for no in ast.walk(arvore):
+        if isinstance(no, ast.Import):
+            if any("sh" in (a.asname, a.name.split(".")[0]) for a in no.names):
+                return True
+        elif isinstance(no, ast.ImportFrom):
+            if (no.module or "").split(".")[0] == "sh":
+                return True
+            if any(a.name == "*" or "sh" in (a.name, a.asname) for a in no.names):
+                return True
+        elif isinstance(no, ast.Call):
+            # __import__(...) e import_module(...): só o nome fixo de outro módulo descarta
+            nome = getattr(no.func, "id", "") or getattr(no.func, "attr", "")
+            if nome in ("__import__", "import_module"):
+                alvo = no.args[0] if no.args else None
+                if not (isinstance(alvo, ast.Constant) and isinstance(alvo.value, str)
+                        and alvo.value.split(".")[0] != "sh"):
+                    return True
+    return False
+
+
 def parse_semgrep_json(data: dict) -> list[Finding]:
     findings: list[Finding] = []
     mapa = {"ERROR": "HIGH", "WARNING": "MEDIUM", "INFO": "LOW"}
@@ -3026,6 +3183,10 @@ def parse_semgrep_json(data: dict) -> list[Finding]:
         # hash bcrypt é hash de senha, não credencial viva: num comentário é
         # exemplo/documentação. Segredo de verdade (api key, private key...) não passa aqui.
         if "bcrypt" in str(r.get("check_id", "")).lower() and _semgrep_linha_comentada(r):
+            continue
+        # as regras python.sh.* olham só o nome: uma variável `sh` qualquer (a aba de
+        # uma planilha, por exemplo) era acusada como se fosse a biblioteca de comandos.
+        if ".python.sh." in f".{r.get('check_id', '')}" and not _pode_usar_lib_sh(str(r.get("path", ""))):
             continue
         findings.append(Finding(
             tool="semgrep",
@@ -5457,6 +5618,35 @@ _EN: dict[str, str] = {
     # --- resultado e relatório no terminal ---------------------------------- #
     "RESULTADO:": "RESULT:",
     "PASSOU": "PASSED",
+    "Policy do RLS baseada em user_metadata (o usuário edita)":
+        "RLS policy based on user_metadata (editable by the user)",
+    "Policy em '{tabela}' decide a permissão por user_metadata, que o próprio usuário pode editar "
+    "(ele se dá o acesso que quiser)":
+        "Policy on '{tabela}' decides access by user_metadata, which users can edit themselves "
+        "(they can grant themselves any access)",
+    "Guarde o papel em app_metadata (só o servidor altera) ou numa tabela de perfis protegida por RLS.":
+        "Store the role in app_metadata (only the server changes it) or in a profiles table "
+        "protected by RLS.",
+    "View materializada do Supabase aberta para a chave anon (não tem RLS)":
+        "Supabase materialized view open to the anon key (it has no RLS)",
+    "View materializada '{view}' no schema public: ela não tem RLS, e quem tem a chave anon pode "
+    "ler tudo o que está nela":
+        "Materialized view '{view}' in the public schema: it has no RLS, and anyone with the anon "
+        "key may read everything in it",
+    " [lê auth.users: mostra e-mail e telefone dos usuários]":
+        " [reads auth.users: shows users' email and phone]",
+    "Tire o acesso: revoke all on {view} from anon, authenticated; ou mude para um schema privado: "
+    "alter materialized view {view} set schema private; Se ela é pública de propósito, marque: "
+    "-- gate: ignore SG058":
+        "Remove access: revoke all on {view} from anon, authenticated; or move it to a private "
+        "schema: alter materialized view {view} set schema private; If it is public on purpose, "
+        "mark it: -- gate: ignore SG058",
+    "Path traversal: dado da requisição decide qual planilha do servidor é aberta.":
+        "Path traversal: request data decides which server spreadsheet is opened.",
+    "Use secure_filename(nome) dentro de uma pasta fixa, ou abra o arquivo enviado: "
+    "load_workbook(request.files[\"f\"]).":
+        "Use secure_filename(name) inside a fixed folder, or open the uploaded file: "
+        "load_workbook(request.files[\"f\"]).",
     "View do Supabase sem security_invoker (passa por cima do RLS)":
         "Supabase view without security_invoker (bypasses RLS)",
     "View '{view}' sem security_invoker: ela lê as tabelas como dona e passa por cima do RLS "
