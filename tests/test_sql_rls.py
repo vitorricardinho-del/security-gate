@@ -256,3 +256,72 @@ def test_view_tem_classificacao_dica_e_ignore(projeto):
     (f,) = r.findings
     assert (f.cwe, f.owasp) == ("CWE-863", "A01:2021") and "alter view v set" in f.fix
     assert r.inline_ignored == 1
+
+
+# --- SG025: "está logado?" escrito sem (true) -------------------------------- #
+@pytest.mark.parametrize("policy", [
+    "create policy p on t for all using (auth.uid() is not null);",
+    "create policy p on t using ((select auth.uid()) is not null);",
+    "create policy p on t for update to authenticated using (auth.role() = 'authenticated');",
+    "create policy p on t for delete using ((select auth.role() as r) = 'authenticated'::text);",
+    "create policy p on t for insert with check (auth.uid() is not null);",
+])
+def test_policy_que_so_pergunta_se_esta_logado(projeto, policy):
+    (a,) = _sql(projeto, BASE + policy + "\n")
+    assert (a.rule, a.severity) == ("SG025", "MEDIUM") and "logado" in a.message
+
+
+@pytest.mark.parametrize("policy", [
+    "create policy p on t for select using (auth.uid() is not null);",            # leitura: comum
+    "create policy p on t for all using (auth.uid() is not null and dono = auth.uid());",
+    "create policy p on t for update using (dono = auth.uid()) with check (auth.uid() is not null);",
+    "create policy p on t as restrictive for all using (auth.uid() is not null);",
+    "create policy p on t for all using (auth.role() = 'service_role');",
+])
+def test_policy_com_logado_e_mais_condicao_nao_acusa(projeto, policy):
+    assert _sql(projeto, BASE + policy + "\n") == []
+
+
+# --- SG057: permissão por dado que o usuário edita --------------------------- #
+@pytest.mark.parametrize("cond, acusa", [
+    ("(auth.jwt() -> 'user_metadata' ->> 'papel') = 'admin'", True),
+    ("exists (select 1 from auth.users where raw_user_meta_data->>'x' = 'y')", True),
+    ("(auth.jwt() -> 'app_metadata' ->> 'papel') = 'admin'", False),
+])
+def test_policy_por_user_metadata(projeto, cond, acusa):
+    achados = _sql(projeto, BASE + f"create policy p on t for select using ({cond});\n")
+    assert [(a.rule, a.severity) for a in achados] == ([("SG057", "HIGH")] if acusa else [])
+
+
+# --- SG058: view materializada e auth.users ----------------------------------- #
+MAT = "create materialized view if not exists m as select * from notas;\n"
+
+
+@pytest.mark.parametrize("texto, sev", [
+    (MAT, "MEDIUM"),
+    ("create materialized view public.m as select email from auth.users;\n", "HIGH"),
+    (MAT + "revoke all on m from anon;\n", "MEDIUM"),
+    ("drop materialized view if exists m;\n" + MAT, "MEDIUM"),
+])
+def test_view_materializada_aberta(projeto, texto, sev):
+    (a,) = _sql(projeto, texto)
+    assert (a.rule, a.severity) == ("SG058", sev)
+    assert ("auth.users" in a.message) is (sev == "HIGH")
+
+
+@pytest.mark.parametrize("texto", [
+    "create materialized view privado.m as select 1;\n",
+    MAT + "revoke all on m from anon, authenticated;\n",
+    MAT + "alter materialized view m set schema privado;\n",
+    MAT + "drop materialized view m;\n",
+])
+def test_view_materializada_fechada(projeto, texto):
+    assert _sql(projeto, texto) == []
+
+
+def test_view_comum_sobre_auth_users_avisa_o_que_expoe(projeto):
+    (a,) = _sql(projeto, "create view v as select email from auth.users;\n")
+    assert a.rule == "SG056" and "e-mail e telefone" in a.message
+    # com security_invoker o visitante não tem acesso a auth.users: a consulta falha
+    assert _sql(projeto, "create view v with (security_invoker = true) as "
+                         "select email from auth.users;\n") == []

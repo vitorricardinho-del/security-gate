@@ -89,6 +89,41 @@ def planilha3():
     return send_file(livro["A"]["1"].value)
 
 
+@app.route("/memoria-ou-disco")
+def memoria_ou_disco():
+    alvo = io.BytesIO(b"")
+    if request.args.get("disco"):
+        alvo = request.args["arquivo"]
+    # ruleid: sg-taint-py-path
+    return send_file(alvo)
+
+
+@app.route("/memoria-duas-vezes", methods=["POST"])
+def memoria_duas_vezes():
+    alvo = io.BytesIO(request.files["f"].read())
+    alvo = io.BytesIO(request.files["g"].read())
+    # ok: sg-taint-py-path
+    return send_file(alvo, mimetype="image/png")
+
+
+@app.route("/abre-planilha")
+def abre_planilha():
+    # ruleid: sg-taint-py-xlsx-path
+    return openpyxl.load_workbook(request.args["nome"])
+
+
+@app.route("/abre-enviada", methods=["POST"])
+def abre_enviada():
+    arquivo = request.files["f"]
+    # ok: sg-taint-py-xlsx-path
+    a = openpyxl.load_workbook(arquivo)
+    # ok: sg-taint-py-xlsx-path
+    b = openpyxl.load_workbook(io.BytesIO(request.files["f"].read()))
+    # ok: sg-taint-py-xlsx-path
+    c = openpyxl.load_workbook(os.path.join("modelos", secure_filename(request.args["nome"])))
+    return str((a, b, c))
+
+
 @app.route("/proxy")
 def proxy():
     url = request.args.get("url")

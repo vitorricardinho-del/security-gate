@@ -3,6 +3,29 @@
 Formato baseado em [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/).
 Versões seguem [SemVer](https://semver.org/lang/pt-BR/): `MAIOR.MENOR.CORREÇÃO`.
 
+## [Não lançado]
+
+Problemas que o gate deixava passar. **Pode criar avisos novos.**
+
+### Adicionado
+- **SG057 (HIGH)**: policy do RLS que decide a permissão por `user_metadata`,
+  que o próprio usuário edita.
+- **SG058 (MEDIUM)**: view materializada no schema `public`, que não tem RLS
+  (HIGH se lê `auth.users`).
+- **sg-taint-py-xlsx-path (MEDIUM)**: `openpyxl.load_workbook` com caminho
+  vindo da requisição. Arquivo enviado (`request.files`) não conta.
+
+### Mudado
+- `SG025` (MEDIUM) reconhece policy de escrita que só pergunta se o usuário
+  está logado: `auth.uid() is not null`, `auth.role() = 'authenticated'`.
+- `SG029` (MEDIUM): ter o Flask-Limiter no projeto não basta mais; o limite
+  precisa valer para a rota de login. `user.bloqueado` também não conta.
+- `SG056` avisa quando a view lê `auth.users`.
+
+### Corrigido
+- `sg-taint-py-path` voltou a acusar a variável que começa como `io.BytesIO` e
+  depois recebe um caminho do usuário (falha da 5.19.0).
+
 ## [5.19.0] — 2026-12-21
 
 Correções achadas ao usar o gate num projeto Flask + Supabase real.
