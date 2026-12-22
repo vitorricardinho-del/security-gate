@@ -53,6 +53,7 @@ Opções da linha de comando sempre têm prioridade sobre o security_gate.toml.
 """
 
 import argparse
+import ast
 import base64
 import contextlib
 import hashlib
@@ -3145,6 +3146,34 @@ def _semgrep_linha_comentada(r: dict) -> bool:
     return bool(primeira) and _is_comment(primeira, ext)
 
 
+def _pode_usar_lib_sh(caminho: str) -> bool:
+    """O arquivo Python pode estar usando a biblioteca `sh` (comandos do sistema)?
+    Só responde False com certeza: na dúvida (arquivo ilegível, erro de sintaxe,
+    `import *`, importação dinâmica) devolve True e o achado continua."""
+    try:
+        arvore = ast.parse(Path(caminho).read_bytes())
+    except (OSError, SyntaxError, ValueError, RecursionError, MemoryError):
+        return True
+    for no in ast.walk(arvore):
+        if isinstance(no, ast.Import):
+            if any("sh" in (a.asname, a.name.split(".")[0]) for a in no.names):
+                return True
+        elif isinstance(no, ast.ImportFrom):
+            if (no.module or "").split(".")[0] == "sh":
+                return True
+            if any(a.name == "*" or "sh" in (a.name, a.asname) for a in no.names):
+                return True
+        elif isinstance(no, ast.Call):
+            # __import__(...) e import_module(...): só o nome fixo de outro módulo descarta
+            nome = getattr(no.func, "id", "") or getattr(no.func, "attr", "")
+            if nome in ("__import__", "import_module"):
+                alvo = no.args[0] if no.args else None
+                if not (isinstance(alvo, ast.Constant) and isinstance(alvo.value, str)
+                        and alvo.value.split(".")[0] != "sh"):
+                    return True
+    return False
+
+
 def parse_semgrep_json(data: dict) -> list[Finding]:
     findings: list[Finding] = []
     mapa = {"ERROR": "HIGH", "WARNING": "MEDIUM", "INFO": "LOW"}
@@ -3154,6 +3183,10 @@ def parse_semgrep_json(data: dict) -> list[Finding]:
         # hash bcrypt é hash de senha, não credencial viva: num comentário é
         # exemplo/documentação. Segredo de verdade (api key, private key...) não passa aqui.
         if "bcrypt" in str(r.get("check_id", "")).lower() and _semgrep_linha_comentada(r):
+            continue
+        # as regras python.sh.* olham só o nome: uma variável `sh` qualquer (a aba de
+        # uma planilha, por exemplo) era acusada como se fosse a biblioteca de comandos.
+        if ".python.sh." in f".{r.get('check_id', '')}" and not _pode_usar_lib_sh(str(r.get("path", ""))):
             continue
         findings.append(Finding(
             tool="semgrep",

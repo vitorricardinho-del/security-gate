@@ -161,3 +161,56 @@ def test_innerhtml_linha_enorme_nao_trava():
     for meio in ("a ? 'b' : ", "(a", "a?.b ", "'x' + ", "((a) "):
         assert rx.search("el.innerHTML = " + meio * 3000 + "z")
     assert time.perf_counter() - inicio < 5
+
+
+# --- variável `sh` que não é a biblioteca de comandos (semgrep) ------------ #
+SH = "python.sh.security.string-concat.string-concat"
+USO_SH = "\ndef f(sh, x):\n    return sh.get(f'{x}id')\n"
+
+
+def _achados_sh(caminho, check_id=SH):
+    return sg.parse_semgrep_json({"results": [
+        {"check_id": check_id, "path": str(caminho), "start": {"line": 3},
+         "extra": {"severity": "ERROR", "message": "sh"}}]})
+
+
+@pytest.mark.parametrize("inicio", [
+    "",
+    "import os\nimport shutil\nfrom shlex import quote\n",
+    "from lxml import etree\nfor sh in etree.parse('a.xml').getroot():\n    sh.get(f'{1}id')\n",
+    "import importlib\nimportlib.import_module('json')\n",
+    "# import sh\ntexto = 'import sh'\n",
+])
+def test_variavel_sh_sem_a_biblioteca_nao_acusa(projeto, inicio):
+    assert _achados_sh(projeto({"app.py": inicio + USO_SH}) / "app.py") == []
+
+
+@pytest.mark.parametrize("inicio", [
+    "import sh\n",
+    "import os, sh\n",
+    "import sh as comandos\n",
+    "import plumbum as sh\n",
+    "from sh import git\n",
+    "from sh.contrib import git\n",
+    "from ferramentas import sh\n",
+    "from ferramentas import comandos as sh\n",
+    "from ferramentas import *\n",
+    "try:\n    import sh\nexcept ImportError:\n    sh = None\n",
+    "def g():\n    import sh\n    sh.ls(f'{1}')\n",
+    "sh = __import__('sh')\n",
+    "import importlib\nsh = importlib.import_module('sh')\n",
+    "import importlib\nsh = importlib.import_module(nome)\n",
+    "isto não é python (\n",
+])
+def test_biblioteca_sh_ou_duvida_continua_acusada(projeto, inicio):
+    (achado,) = _achados_sh(projeto({"app.py": inicio + USO_SH}) / "app.py")
+    assert achado.severity == "HIGH"
+
+
+def test_sh_arquivo_que_nao_abre_continua_acusado(tmp_path):
+    assert len(_achados_sh(tmp_path / "sumiu.py")) == 1
+
+
+def test_outra_regra_no_mesmo_arquivo_continua(projeto):
+    arq = projeto({"app.py": USO_SH}) / "app.py"
+    assert len(_achados_sh(arq, "python.lang.security.audit.subprocess-shell-true.subprocess-shell-true")) == 1

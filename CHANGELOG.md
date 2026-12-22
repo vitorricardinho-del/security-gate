@@ -25,6 +25,9 @@ Problemas que o gate deixava passar. **Pode criar avisos novos.**
 ### Corrigido
 - `sg-taint-py-path` voltou a acusar a variável que começa como `io.BytesIO` e
   depois recebe um caminho do usuário (falha da 5.19.0).
+- Alarme falso HIGH do semgrep (`python.sh.*`) em variável chamada `sh` que não
+  é a biblioteca de comandos, como a aba de uma planilha. Se o arquivo importa a
+  `sh`, ou se não dá para ter certeza, o achado continua.
 
 ## [5.19.0] — 2026-12-21
 

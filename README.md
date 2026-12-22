@@ -427,6 +427,9 @@ no CI.
   `.svelte-kit`, `.output`, `.vercel`, `.turbo`, `coverage`, virtualenvs) são
   ignoradas.
 - **Em Python, docstrings e comentários não contam.**
+- **Variável chamada `sh` não é a biblioteca `sh`.** As regras `python.sh.*` do
+  semgrep só contam quando o arquivo importa essa biblioteca (ou quando não dá
+  para ter certeza).
 
 Regras de **segredo vazado** são a exceção a tudo isso: continuam olhando
 comentários, testes e exemplos. Uma chave num comentário vazou do mesmo jeito.
