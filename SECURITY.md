@@ -15,8 +15,8 @@ reportar, se puder.
 
 | Versão | Suporte |
 |--------|---------|
-| 5.19.x | ✅ |
-| < 5.19 | ❌ |
+| 5.20.x | ✅ |
+| < 5.20 | ❌ |
 
 ## Como reportar
 

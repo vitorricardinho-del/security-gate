@@ -77,7 +77,7 @@ from typing import NamedTuple
 from collections.abc import Callable
 from urllib.parse import quote
 
-__version__ = "5.19.0"
+__version__ = "5.20.0"
 
 # --------------------------------------------------------------------------- #
 # Saída em UTF-8 (evita erro de símbolos no terminal do Windows)
