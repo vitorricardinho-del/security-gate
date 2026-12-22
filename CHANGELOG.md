@@ -3,7 +3,7 @@
 Formato baseado em [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/).
 Versões seguem [SemVer](https://semver.org/lang/pt-BR/): `MAIOR.MENOR.CORREÇÃO`.
 
-## [Não lançado]
+## [5.19.0] — 2026-12-21
 
 Correções achadas ao usar o gate num projeto Flask + Supabase real.
 
