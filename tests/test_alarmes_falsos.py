@@ -3,6 +3,8 @@ Alarmes falsos achados no benchmark da v5.13 (apps reais baixados do GitHub).
 Cada teste reproduz o caso mínimo e o caso parecido que continua sendo acusado.
 """
 
+import time
+
 import pytest
 from conftest import regras, rodar_custom
 
@@ -118,3 +120,44 @@ def test_only_aceita_virgula(cli, projeto):
     r = cli(raiz, "--only", "custom,bandit", "--no-config")
     assert "desconhecido" not in r.stdout + r.stderr
     assert "custom" in r.stdout
+
+
+# --- SG033: só textos fixos, com ternário ou soma ---------------------------- #
+@pytest.mark.parametrize("js", [
+    "el.innerHTML = ok ? '<b>sim</b>' : '<b>não</b>';\n",
+    "el.innerHTML = lista.includes(x) && n > 0 ? \"a\" : 'b';\n",
+    "el.innerHTML = tipo === 'x' ? 'a' : tipo === 'y' ? 'b' : '';\n",
+    "el.innerHTML = o?.ok ? `a` : `b`;\n",
+    "el.innerHTML = '<ul>' + '<li>a</li>' + '</ul>';\n",
+    "el.innerHTML = ok\n  ? '<b>sim</b>'\n  : '<b>não</b>';\n",
+    "el.innerHTML =\n  '<ul>'\n  + '</ul>';\n",
+    "el.insertAdjacentHTML('beforeend', ok ? '<i></i>' : '<b></b>');\n",
+])
+def test_innerhtml_so_com_texto_fixo(projeto, js):
+    assert rodar_custom(projeto({"app.js": js})) == []
+
+
+@pytest.mark.parametrize("js", [
+    "el.innerHTML = ok ? '<b>sim</b>' : nome;\n",
+    "el.innerHTML = ok ? nome : '<b>não</b>';\n",
+    "el.innerHTML = ok ? '<b>' + nome : 'x';\n",
+    "el.innerHTML = ok ? 'x' : '<b>' + nome;\n",
+    "el.innerHTML = nome + (ok ? 'a' : 'b');\n",
+    "el.innerHTML = (ok ? 'a' : 'b') + nome;\n",
+    "el.innerHTML = ok ? `<b>${nome}</b>` : '';\n",
+    "el.innerHTML = nome + \" ? 'a' : 'b';\";\n",
+    "el.innerHTML = '<b>' + nome + '</b>';\n",
+    "el.innerHTML = ok\n  ? '<b>sim</b>'\n  : nome;\n",
+    "el.innerHTML = '<b>'\n  + nome;\n",
+    "el.insertAdjacentHTML('beforeend', ok ? nome : '');\n",
+])
+def test_innerhtml_com_dado_dinamico_continua(projeto, js):
+    assert regras(rodar_custom(projeto({"app.js": js}))) == {"SG033"}
+
+
+def test_innerhtml_linha_enorme_nao_trava():
+    rx = next(r["re"] for r in sg.LINE_RULES if r["id"] == "SG033")
+    inicio = time.perf_counter()
+    for meio in ("a ? 'b' : ", "(a", "a?.b ", "'x' + ", "((a) "):
+        assert rx.search("el.innerHTML = " + meio * 3000 + "z")
+    assert time.perf_counter() - inicio < 5

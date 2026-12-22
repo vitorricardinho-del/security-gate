@@ -178,3 +178,81 @@ def test_sinal_de_supabase_fora_dos_arquivos_mudados(projeto):
                     "requirements.txt": "supabase\n"})
     ctx = sg.ScanContext(root=str(raiz), changed=["m/001.sql"])
     assert regras(sg.run_custom(ctx)) == {"SG023"}
+
+
+# --- SG056: view sem security_invoker --------------------------------------- #
+VIEW = "create or replace view public.v as select * from notas;\n"
+ALTER = "alter view public.v set (security_invoker = true);\n"
+
+
+def _views(projeto, arquivos):
+    achados = rodar_custom(projeto({**SUPABASE, **arquivos}))
+    return [(f.file, f.line, f.severity) for f in achados if f.rule == "SG056"]
+
+
+@pytest.mark.parametrize("texto", [
+    VIEW,
+    'create view "v" (a, b) as select a, b from notas;\n',
+    "create view v with (security_barrier = true) as select 1;\n",
+    "create view v with (security_invoker = false) as select 1;\n",
+    ALTER + VIEW,                                        # o create de depois apaga a opção
+    VIEW + "alter view v set (security_barrier = true);\n",
+    "drop view if exists v;\n" + VIEW,
+    VIEW + "revoke all on v from anon;\n",               # logado ainda lê tudo
+])
+def test_view_sem_security_invoker(projeto, texto):
+    (achado,) = _views(projeto, {"s.sql": texto})
+    assert achado[2] == "HIGH"
+
+
+@pytest.mark.parametrize("texto", [
+    "create view v with (security_invoker = true) as select 1;\n",
+    "create or replace view v\n  with (security_barrier, security_invoker=on)\nas select 1;\n",
+    "create view v with (security_invoker) as select 1;\n",
+    VIEW + ALTER,
+    VIEW + "alter view if exists v set (security_invoker = 'on');\n",
+    VIEW + "drop view v cascade;\n",
+    VIEW + "revoke all on v from anon, authenticated;\n",
+    "create temp view v as select 1;\n",
+    "create view privado.v as select 1;\n",
+    "-- create view v as select 1;\n",
+])
+def test_view_protegida_nao_acusa(projeto, texto):
+    assert _views(projeto, {"s.sql": texto}) == []
+
+
+def test_view_que_filtra_pelo_usuario_so_avisa(projeto):
+    texto = "create view v as select * from notas where dono = auth.uid();\n"
+    assert _views(projeto, {"s.sql": texto}) == [("s.sql", 1, "MEDIUM")]
+
+
+def test_view_corrigida_em_outro_arquivo(projeto):
+    assert _views(projeto, {"m/001_a.sql": VIEW, "m/002_b.sql": ALTER}) == []
+
+
+def test_view_corrigida_em_arquivo_sem_ordem_conhecida(projeto):
+    assert _views(projeto, {"views.sql": VIEW, "correcoes.sql": ALTER}) == []
+
+
+def test_view_recriada_em_migracao_posterior_perde_a_protecao(projeto):
+    arquivos = {"m/001.sql": VIEW, "m/002.sql": ALTER, "m/003.sql": VIEW}
+    assert _views(projeto, arquivos) == [("m/003.sql", 1, "HIGH")]
+
+
+def test_view_corrigida_em_outro_arquivo_no_modo_changed(projeto):
+    raiz = projeto({**SUPABASE, "m/001.sql": VIEW, "m/002.sql": ALTER})
+    ctx = sg.ScanContext(root=str(raiz), changed=["m/001.sql"])
+    assert sg.run_custom(ctx) == []
+
+
+def test_view_fora_do_supabase_nao_acusa(projeto):
+    assert rodar_custom(projeto({"schema.sql": "create view v as select 1;\n"})) == []
+
+
+def test_view_tem_classificacao_dica_e_ignore(projeto):
+    raiz = projeto({**SUPABASE, "a.sql": VIEW, "b.sql": "-- gate: ignore SG056 (pública)\n"
+                                                      "create view w as select 1;\n"})
+    r = sg.run_gate(sg.ScanContext(root=str(raiz)), ["HIGH"], ["custom"])
+    (f,) = r.findings
+    assert (f.cwe, f.owasp) == ("CWE-863", "A01:2021") and "alter view v set" in f.fix
+    assert r.inline_ignored == 1

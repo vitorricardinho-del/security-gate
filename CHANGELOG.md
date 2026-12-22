@@ -3,6 +3,40 @@
 Formato baseado em [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/).
 Versões seguem [SemVer](https://semver.org/lang/pt-BR/): `MAIOR.MENOR.CORREÇÃO`.
 
+## [Não lançado]
+
+Correções achadas ao usar o gate num projeto Flask + Supabase real.
+
+### Adicionado
+- **SG056 (HIGH)**: view do Supabase sem `security_invoker`, que lê as tabelas
+  como dona e passa por cima do RLS (CWE-863, A01:2021). Reconhece o `alter
+  view` em outro arquivo e a ordem das migrações numeradas. MEDIUM quando a
+  view já filtra por `auth.uid()`/`auth.jwt()`.
+- Campo `incompleto` no JSON.
+
+### Mudado
+- Scanner com erro ou tempo esgotado: o resultado agora é **⚠ INCOMPLETO**, e
+  não mais "✔ PASSOU — mas incompleto", no terminal, Markdown, HTML e texto
+  para a IA. Vale também quando nenhum scanner rodou. Os campos
+  `resultado`/`result` do JSON não mudaram.
+- **Código de saída 3 quando todos os scanners dão erro** (antes era `0`): nada
+  foi conferido, então o CI não pode ficar verde. Na GitHub Action, `result`
+  vira `error`. Se só parte falhar, continua `0`; com `--strict`, continua `1`.
+- pip-audit e osv-scanner guardam até 60s do tempo limite para a consulta
+  reserva: a consulta completa tem 240s dos 300s padrão.
+
+### Corrigido
+- **semgrep** com `SEMGREP_SEND_METRICS=off` não falha mais: usa pacotes fixos
+  no lugar do `--config auto`.
+- **pip-audit e osv-scanner** com versões que conflitam entre si: explicam o
+  motivo, conferem o que dá sem resolver dependências e dizem o que ficou sem
+  conferir.
+- Menos alarme falso: `SG033` com textos fixos somados ou escolhidos por
+  ternário; `sg-taint-py-path` com arquivo em memória (`io.BytesIO`); `SG029`
+  reconhece limite próprio que responde 429, com qualquer nome.
+- `SG033` agora vê o dado dinâmico somado na linha de baixo
+  (`el.innerHTML = '<b>'` + quebra de linha + `+ nome`), que antes escapava.
+
 ## [5.18.0] — 2026-12-10
 
 O gate vira uma GitHub Action de uma linha:

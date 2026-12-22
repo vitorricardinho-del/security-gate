@@ -122,3 +122,57 @@ def test_modo_changed_le_o_projeto_todo(projeto):
     raiz = projeto({"app.py": APP, "seguranca.py": "CSRFProtect(app)\nTalisman(app)\n"})
     ctx = sg.ScanContext(root=str(raiz), changed=["app.py"])
     assert regras(sg.run_custom(ctx)) & {"SG028", "SG030"} == set()
+
+
+# --- SG029: limite próprio com qualquer nome --------------------------------- #
+LOGIN = '''from flask import Flask, abort, request
+app = Flask(__name__)
+{antes}
+
+@app.route("/login", methods=["POST"])
+{decorator}def login():
+    {corpo}
+    return "ok"
+'''
+
+
+def _login(antes="", decorator="", corpo="pass"):
+    return LOGIN.format(antes=antes, decorator=decorator, corpo=corpo)
+
+
+AJUDANTE = "def freio(ip):\n    if passou_do_ponto(ip):\n        abort(429)\n"
+GERAL = "@app.before_request\ndef freio():\n    if {cond}:\n        return 'espere', 429\n"
+
+
+@pytest.mark.parametrize("arquivos", [
+    {"app.py": _login(corpo="if excedeu(request.remote_addr): return 'espere', 429")},
+    {"app.py": _login(corpo="if excedeu(1): return jsonify({\n        'erro': 1}), 429")},
+    {"app.py": _login(antes=AJUDANTE, corpo="freio(request.remote_addr)")},
+    {"app.py": _login(corpo="guarda.freio(request.remote_addr)"), "guarda.py": AJUDANTE},
+    {"app.py": _login(decorator="@freio\n"),
+     "guarda.py": "def freio(f):\n    def g(*a):\n        if cheio():\n"
+                  "            raise TooManyRequests()\n        return f(*a)\n    return g\n"},
+    {"app.py": _login(antes=GERAL.format(cond="request.path == '/login' and cheio()"))},
+    {"app.py": _login(antes=GERAL.format(cond="cheio()"))},
+])
+def test_login_com_limite_de_outro_nome(projeto, arquivos):
+    assert "SG029" not in regras(_achados(projeto, arquivos))
+
+
+@pytest.mark.parametrize("arquivos", [
+    # função existe mas o login não usa
+    {"app.py": _login(antes=AJUDANTE)},
+    # o 429 é o status de OUTRA api, só comparado
+    {"app.py": _login(corpo="r = chama_api(); print(r.status_code == 429)")},
+    {"app.py": _login(antes="def busca():\n    return pega().status_code == 429\n", corpo="busca()")},
+    # o limite é de outra rota
+    {"app.py": _login(antes=GERAL.format(cond="request.path == '/api/enviar' and cheio()"))},
+    {"app.py": _login() + "\n@app.route('/enviar', methods=['POST'])\ndef enviar():\n"
+                          "    return 'espere', 429\n"},
+    # método de um objeto com o mesmo nome de uma função que limita
+    {"app.py": _login(antes=AJUDANTE, corpo="carro.freio(1)")},
+    # a palavra só aparece no endereço da rota
+    {"app.py": _login().replace('"/login"', '"/login/bloqueado"')},
+])
+def test_login_sem_limite_continua_acusado(projeto, arquivos):
+    assert "SG029" in regras(_achados(projeto, arquivos))

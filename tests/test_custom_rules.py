@@ -249,5 +249,5 @@ def test_list_rules_cobre_todas_as_regras():
     extras = {"SG013", "SG014", "SG015", "SG023", "SG024", "SG025", "SG026", "SG027",
               "SG028", "SG029", "SG030", "SG036", "SG038", "SG042", "SG043", "SG044",
               "SG045", "SG046", "SG047", "SG048", "SG049", "SG050",
-              "SG051", "SG052"}
+              "SG051", "SG052", "SG056"}
     assert ids_linha | extras == set(sg.RULE_INFO)

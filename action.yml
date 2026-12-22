@@ -53,10 +53,10 @@ inputs:
 
 outputs:
   result:
-    description: '"passed", "failed" ou "error" (opção inválida, caminho que não existe).'
+    description: '"passed", "failed" ou "error" (opção inválida, caminho que não existe, nada foi conferido).'
     value: ${{ steps.gate.outputs.result }}
   exit-code:
-    description: Código de saída do gate (0 passou, 1 reprovou, 2 erro).
+    description: Código de saída do gate (0 passou, 1 reprovou, 2 erro de uso, 3 nada foi conferido).
     value: ${{ steps.gate.outputs.exit-code }}
   sarif:
     description: Caminho do arquivo SARIF.

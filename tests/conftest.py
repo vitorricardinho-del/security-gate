@@ -39,6 +39,8 @@ def sem_internet(monkeypatch, tmp_path_factory):
         raise OSError(f"teste sem internet: {url}")
 
     monkeypatch.setattr(sg, "_baixar_json", _bloqueado)
+    # a telemetria do semgrep desligada no PC de quem testa muda o comando montado
+    monkeypatch.delenv("SEMGREP_SEND_METRICS", raising=False)
 
 
 @pytest.fixture

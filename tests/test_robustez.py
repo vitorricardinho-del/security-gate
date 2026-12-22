@@ -39,7 +39,7 @@ def test_pip_audit_com_conflito_explica(monkeypatch, tmp_path):
     monkeypatch.setattr(sg, "_run", lambda cmd, timeout=None: _cp("", err, 1))
     with pytest.raises(sg.ScannerError) as e:
         sg.run_pip_audit(sg.ScanContext(root=str(tmp_path)))
-    assert "osv-scanner audita sem instalar" in str(e.value)
+    assert "não instalam juntas" in str(e.value)
     assert str(tmp_path) not in str(e.value)
 
 
@@ -74,11 +74,12 @@ def _quebra(ctx):
     raise sg.ScannerError("saiu com código 1: boom")
 
 
-def test_gate_mostra_scanner_com_erro_e_passou_incompleto(capsys):
+def test_gate_mostra_scanner_com_erro_e_fica_incompleto(capsys):
     r = _gate_com({"ok": (None, lambda ctx: []), "ruim": (None, _quebra)})
     assert r.passed and r.failed == ["ruim (saiu com código 1: boom)"]
     sg.print_report(r, ["HIGH"])
-    assert "incompleto" in capsys.readouterr().out
+    saida = capsys.readouterr().out
+    assert "INCOMPLETO" in saida and "PASSOU" not in saida
 
 
 def test_strict_reprova_quando_scanner_quebra():
